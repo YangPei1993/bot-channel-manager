@@ -10,6 +10,9 @@ final class WorkspaceStore {
     var notice = ""
     var openMausBotStatus = "正在读取 OpenMausBot…"
     var linking = false
+    var detectedCLIs: [BackendKind: DetectedCLI] = [:]
+    var scanningCLIs = false
+    var installingCLIs: Set<BackendKind> = []
     var statuses: [UUID: String] = [:]
     var logs: [UUID: String] = [:]
 
@@ -53,11 +56,36 @@ final class WorkspaceStore {
         try BridgeRuntime.savePrivate(encoder.encode(workspace), to: workspaceFile)
     }
 
-    func addBot() -> UUID {
-        let profile = BotProfile(name: "新机器人", kind: .custom)
+    func addBot(_ kind: BackendKind = .custom) -> UUID {
+        let profile = BotProfile(name: kind == .custom ? "新机器人" : kind.title, kind: kind)
         workspace.profiles.append(profile)
         save()
         return profile.id
+    }
+
+    func refreshCLIs() async {
+        guard !scanningCLIs else { return }
+        scanningCLIs = true
+        defer { scanningCLIs = false }
+        await withTaskGroup(of: (BackendKind, DetectedCLI?).self) { group in
+            for option in AgentCLI.supported {
+                group.addTask { (option.kind, await AgentCLIService.detect(option)) }
+            }
+            for await (kind, found) in group where !installingCLIs.contains(kind) {
+                detectedCLIs[kind] = found
+            }
+        }
+    }
+
+    func installCLI(_ option: AgentCLI) async {
+        guard installingCLIs.insert(option.kind).inserted else { return }
+        defer { installingCLIs.remove(option.kind) }
+        do {
+            detectedCLIs[option.kind] = try await AgentCLIService.install(option)
+            notice = "\(option.kind.title) 已安装。可按下方命令在终端登录。"
+        } catch {
+            notice = "\(option.kind.title) 安装失败。请检查 Node.js、npm 和网络，或使用官方安装说明。"
+        }
     }
 
     func addChannel(_ platform: ChannelPlatform) -> UUID {
@@ -240,7 +268,8 @@ final class WorkspaceStore {
     }
 
     private func writeBridgeConfig(_ channel: ChannelConfiguration, profile: BotProfile, suffix: String = "") throws -> URL {
-        let settings = try BridgeRuntime.settings(for: channel, profile: profile)
+        let settings = try BridgeRuntime.settings(for: channel, profile: profile,
+            detectedExecutable: detectedCLIs[profile.kind]?.path)
         let config = runningDirectory.appending(path: channel.id.uuidString + suffix + ".json")
         try BridgeRuntime.savePrivate(JSONSerialization.data(withJSONObject: settings, options: .prettyPrinted), to: config)
         return config

@@ -1,0 +1,83 @@
+const names = {
+  claude: "Claude Code",
+  gemini: "Gemini CLI",
+  opencode: "OpenCode",
+  cursor: "Cursor Agent"
+};
+
+export function agentArguments(kind, model, session, prompt) {
+  const selectedModel = model ? ["--model", model] : [];
+  switch (kind) {
+    case "claude":
+      return ["--print", "--output-format", "json", "--permission-mode", "plan",
+        ...selectedModel, ...(session ? ["--resume", session] : []), "--", prompt];
+    case "gemini":
+      return ["--output-format", "stream-json", "--approval-mode", "plan",
+        ...selectedModel, ...(session ? ["--resume", session] : []), "--prompt=" + prompt];
+    case "opencode":
+      return ["run", "--format", "json", "--agent", "plan",
+        ...selectedModel, ...(session ? ["--session", session] : []), "--", prompt];
+    case "cursor":
+      return ["--print", "--output-format", "json", "--mode", "ask",
+        ...selectedModel, ...(session ? ["--resume", session] : []), "--", prompt];
+    default:
+      throw new Error("不支持的 AI 后端。");
+  }
+}
+
+function readEvents(output) {
+  try {
+    return [JSON.parse(output)];
+  } catch {
+    return output.split("\n").flatMap(line => {
+      try { return [JSON.parse(line)]; } catch { return []; }
+    });
+  }
+}
+
+export function parseAgentOutput(kind, output) {
+  const events = readEvents(output).filter(event => event && typeof event === "object");
+  const result = events.findLast(event => event.type === "result");
+  if (kind === "claude" || kind === "cursor") {
+    return {
+      id: result?.session_id,
+      text: result?.result,
+      failed: result?.is_error || (result?.subtype && result.subtype !== "success")
+    };
+  }
+  if (kind === "gemini") {
+    const init = events.find(event => event.type === "init");
+    return {
+      id: init?.session_id ?? events[0]?.session_id,
+      text: events.filter(event => event.type === "message" && event.role === "assistant")
+        .map(event => event.content ?? "").join("") || events[0]?.response,
+      failed: result?.status === "error" || result?.is_error || Boolean(events[0]?.error)
+    };
+  }
+  if (kind === "opencode") {
+    return {
+      id: events.find(event => typeof event.sessionID === "string")?.sessionID,
+      text: events.filter(event => event.type === "text" && typeof event.part?.text === "string")
+        .map(event => event.part.text).join("\n\n"),
+      failed: events.some(event => event.type === "error")
+    };
+  }
+  throw new Error("不支持的 AI 后端。");
+}
+
+export async function replyFromAgent(kind, cli, model, prompt, store, run) {
+  const session = await store.get();
+  const { code, text: output, errors = "" } = await run(cli, agentArguments(kind, model, session, prompt), "");
+  const { id, text, failed } = parseAgentOutput(kind, output);
+  await store.set(id);
+  if (/Workspace Trust Required|Approval mode overridden.*not trusted/i.test(errors)) {
+    throw new Error(names[kind] + " 需要先在终端确认所选工作目录。");
+  }
+  if (kind === "gemini" && /UNSUPPORTED_CLIENT|IneligibleTierError/i.test(errors)) {
+    throw new Error("Gemini CLI 当前登录方式与这个客户端不兼容。请在终端升级 CLI 或重新选择验证方式。");
+  }
+  if (code !== 0 || failed || typeof text !== "string" || !text.trim()) {
+    throw new Error(names[kind] + " 未返回有效回复。请在终端检查登录、模型和工作目录。");
+  }
+  return text.trim();
+}

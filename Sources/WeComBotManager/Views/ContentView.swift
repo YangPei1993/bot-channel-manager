@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum Selection: Hashable {
-    case bot(UUID), channel(UUID)
+    case bot(UUID), channel(UUID), localCLIs
 }
 
 struct ContentView: View {
@@ -23,6 +23,10 @@ struct ContentView: View {
                             .badge(store.statuses[channel.id] == "已连接" ? Text("在线") : nil)
                             .tag(Selection.channel(channel.id))
                     }
+                }
+                Section("工具") {
+                    Label("本机 CLI", systemImage: "terminal")
+                        .tag(Selection.localCLIs)
                 }
             }
             .listStyle(.sidebar)
@@ -73,7 +77,9 @@ struct ContentView: View {
             if selection == nil, let first = store.workspace.profiles.first {
                 selection = .bot(first.id)
             }
-            await store.refreshOpenMausBot()
+            async let openMaus: Void = store.refreshOpenMausBot()
+            await store.refreshCLIs()
+            await openMaus
         }
     }
 
@@ -95,6 +101,8 @@ struct ContentView: View {
                 })
                 .id(id)
             }
+        case .localCLIs:
+            LocalCLIView(store: store, onAdd: { selection = .bot(store.addBot($0)) })
         case nil:
             ContentUnavailableView("选择机器人或渠道", systemImage: "sidebar.left")
         }

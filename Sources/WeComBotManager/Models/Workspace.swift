@@ -1,7 +1,7 @@
 import Foundation
 
-enum BackendKind: String, Codable, CaseIterable, Identifiable {
-    case openMausBot, codex, custom
+enum BackendKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case openMausBot, codex, claude, gemini, opencode, cursor, custom
 
     var id: Self { self }
 
@@ -9,6 +9,10 @@ enum BackendKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .openMausBot: "OpenMausBot"
         case .codex: "Codex"
+        case .claude: "Claude Code"
+        case .gemini: "Gemini CLI"
+        case .opencode: "OpenCode"
+        case .cursor: "Cursor Agent"
         case .custom: "自定义 CLI"
         }
     }
@@ -17,6 +21,10 @@ enum BackendKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .openMausBot: "bubble.left.and.bubble.right"
         case .codex: "chevron.left.forwardslash.chevron.right"
+        case .claude: "asterisk"
+        case .gemini: "sparkles"
+        case .opencode: "chevron.left.forwardslash.chevron.right"
+        case .cursor: "cursorarrow"
         case .custom: "terminal"
         }
     }

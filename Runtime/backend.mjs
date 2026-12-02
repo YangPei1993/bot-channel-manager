@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sessionStore } from "./channels/conversations.mjs";
+import { replyFromAgent } from "./agents.mjs";
 
 const [kind, cli, target, targetType] = process.argv.slice(2);
 const store = sessionStore([kind, cli, target, targetType, process.cwd()]);
@@ -93,7 +94,10 @@ try {
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
   if (!input.trim()) throw new Error("收到的消息为空。");
-  const reply = kind === "openmausbot" ? await replyFromOpenMausBot(input) : await replyFromCodex(input);
+  let reply;
+  if (kind === "openmausbot") reply = await replyFromOpenMausBot(input);
+  else if (kind === "codex") reply = await replyFromCodex(input);
+  else reply = await replyFromAgent(kind, cli, target, input, store, run);
   process.stdout.write(reply + "\n");
 } catch (error) {
   const message = error instanceof SyntaxError ? "AI 返回的内容无法解析。" : error.message;

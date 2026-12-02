@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import testFramework from "node:test";
+import { agentArguments, parseAgentOutput, replyFromAgent } from "../Runtime/agents.mjs";
 import { resetReply, sequenceConversation } from "../Runtime/channels/conversations.mjs";
 import { connectFeishu } from "../Runtime/channels/feishu.mjs";
 import { createRouter, runCommand, splitText } from "../Runtime/channels/router.mjs";
@@ -18,6 +19,49 @@ const { test } = testFramework;
 const moduleRoot = process.env.BOT_CHANNEL_MODULE_ROOT
   ?? join(homedir(), "Library/Application Support/WeComBotManager/runtime/node_modules");
 const disabledReply = '已暂停，稍后再试。\n自定义内容包含 "$&" 和 `引号`。';
+
+test("四种 CLI 预设使用各自的结构化回复和会话参数", async () => {
+  const uuid = "d03a569e-a99e-4ea2-82f3-2ed37182a1c9";
+  const cases = [
+    ["claude", uuid, "--resume", JSON.stringify({
+      type: "result", subtype: "success", result: "answer", session_id: uuid
+    })],
+    ["cursor", uuid, "--resume", JSON.stringify({
+      type: "result", subtype: "success", result: "answer", session_id: uuid
+    })],
+    ["gemini", uuid, "--resume", [
+      { type: "init", session_id: uuid },
+      { type: "message", role: "user", content: "ignored" },
+      { type: "message", role: "assistant", content: "an" },
+      { type: "message", role: "assistant", content: "swer", delta: true },
+      { type: "result", status: "success" }
+    ].map(JSON.stringify).join("\n")],
+    ["opencode", "ses_fixture0001", "--session", [
+      { type: "step_start", sessionID: "ses_fixture0001" },
+      { type: "text", sessionID: "ses_fixture0001", part: { text: "answer" } }
+    ].map(JSON.stringify).join("\n")]
+  ];
+  for (const [kind, id, resume, output] of cases) {
+    let session;
+    const invocations = [];
+    const store = { get: async () => session, set: async id => { session = id; } };
+    const run = async (_, args) => {
+      invocations.push(args);
+      return { code: 0, text: output };
+    };
+    assert.equal(await replyFromAgent(kind, "cli", "model", "--literal", store, run), "answer");
+    assert.equal(session, id);
+    assert.equal(await replyFromAgent(kind, "cli", "model", "next", store, run), "answer");
+    assert.equal(invocations[0].includes(resume), false);
+    assert.equal(invocations[1][invocations[1].indexOf(resume) + 1], id);
+    assert.deepEqual(invocations[0].slice(-1), [kind === "gemini" ? "--prompt=--literal" : "--literal"]);
+  }
+  assert.equal(parseAgentOutput("claude", '{"type":"result","is_error":true}').failed, true);
+  assert.equal(agentArguments("cursor", "", undefined, "ok").includes("--force"), false);
+  await assert.rejects(replyFromAgent("cursor", "cli", "", "prompt",
+    { get: async () => undefined, set: async () => {} },
+    async () => ({ code: 1, text: "", errors: "Workspace Trust Required" })), /工作目录/);
+});
 
 test("共享权限档位、去重及未知用户仅在私聊收到提示", async () => {
   for (const access of ["everyone", "allowlist", "disabled"]) {

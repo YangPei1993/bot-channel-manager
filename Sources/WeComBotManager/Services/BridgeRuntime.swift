@@ -58,7 +58,8 @@ struct BridgeRuntime {
         return arguments
     }
 
-    static func settings(for channel: ChannelConfiguration, profile: BotProfile) throws -> [String: Any] {
+    static func settings(for channel: ChannelConfiguration, profile: BotProfile,
+                         detectedExecutable: String?) throws -> [String: Any] {
         guard channel.hasCredential else {
             throw WorkspaceError.message("请填写\(channel.platform.title)的全部连接凭证。")
         }
@@ -88,9 +89,13 @@ struct BridgeRuntime {
             command = [node.path, wrapper.path, "openmausbot", openMausBot.path,
                        profile.target.trimmed, profile.targetType.rawValue]
             input = .stdin
-        case .codex:
-            let executable = profile.executable.trimmed.isEmpty ? defaultCodex.path : profile.executable.trimmed
-            command = [node.path, wrapper.path, "codex", try executablePath(executable), profile.target.trimmed]
+        case .codex, .claude, .gemini, .opencode, .cursor:
+            let path = profile.executable.trimmed
+            let available = path.isEmpty ? detectedExecutable ?? (profile.kind == .codex ? defaultCodex.path : nil) : path
+            guard let available else {
+                throw WorkspaceError.message("请在「本机 CLI」中检测或安装\(profile.kind.title)，或填写可执行文件路径。")
+            }
+            command = [node.path, wrapper.path, profile.kind.rawValue, try executablePath(available), profile.target.trimmed]
             input = .stdin
         case .custom:
             let executable = try executablePath(profile.executable.trimmed)

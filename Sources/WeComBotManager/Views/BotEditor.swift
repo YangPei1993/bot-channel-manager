@@ -38,12 +38,18 @@ struct BotEditor: View {
 
                 switch profile.kind {
                 case .openMausBot: openMausBotFields
-                case .codex: codexFields
+                case .codex, .claude, .gemini, .opencode, .cursor:
+                    if let option = AgentCLI.option(for: profile.kind) { cliFields(option) }
                 case .custom: customFields
                 }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
+        }
+        .onChange(of: profile.kind) { _, kind in
+            profile.executable = ""
+            profile.target = kind == .openMausBot ? "MausBot" : ""
+            profile.targetType = .name
         }
         .confirmationDialog("删除这个本地机器人配置？", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("删除机器人", role: .destructive, action: onDelete)
@@ -86,14 +92,36 @@ struct BotEditor: View {
         }
     }
 
-    private var codexFields: some View {
-        Section("Codex") {
-            TextField("可执行文件", text: $profile.executable)
-            TextField("模型（可选）", text: $profile.target, prompt: Text("使用 Codex 的默认模型"))
+    private func cliFields(_ option: AgentCLI) -> some View {
+        let detected = store.detectedCLIs[option.kind]
+        return Section(option.kind.title) {
+            LabeledContent("检测结果") {
+                Text(detected.map { "已检测到 \($0.version)" }
+                    ?? (store.scanningCLIs ? "正在检测…" : "未检测到"))
+                    .foregroundStyle(.secondary)
+            }
+            TextField("可执行文件（可选）", text: $profile.executable,
+                      prompt: Text(detected?.path ?? "留空时使用自动检测路径"))
+            TextField("模型（可选）", text: $profile.target, prompt: Text("使用 CLI 的默认模型"))
             TextField("工作目录（可选）", text: $profile.workingDirectory)
-            Text("使用本机 Codex 登录状态。这个预设按只读模式运行。")
+            HStack {
+                Button("重新检测") { Task { await store.refreshCLIs() } }
+                    .disabled(store.scanningCLIs)
+                if detected == nil, option.package != nil {
+                    Button(store.installingCLIs.contains(option.kind) ? "安装中…" : "安装 CLI") {
+                        Task { await store.installCLI(option) }
+                    }
+                    .disabled(store.installingCLIs.contains(option.kind) || store.scanningCLIs)
+                }
+                Link("官方安装说明", destination: option.guide)
+            }
+            Text("使用本机 CLI 登录状态。预设使用\(option.mode)。若 CLI 要求信任工作目录，可先在所选目录交互启动并确认。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Text(option.setupCommand(executable: profile.executable.trimmed.isEmpty ? detected?.path : profile.executable.trimmed))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
         }
     }
 

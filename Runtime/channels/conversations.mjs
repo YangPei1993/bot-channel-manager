@@ -73,6 +73,10 @@ function validID(id) {
   return typeof id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
 }
 
+function validBackendID(id) {
+  return validID(id) || (typeof id === "string" && /^ses_[A-Za-z0-9_-]{6,120}$/.test(id));
+}
+
 export function sessionStore(backend) {
   const directory = process.env.BOT_CHANNEL_SESSION_DIRECTORY;
   const key = process.env.BOT_CHANNEL_CONVERSATION_KEY;
@@ -83,10 +87,10 @@ export function sessionStore(backend) {
   return {
     async get() {
       const saved = await readPrivate(file);
-      return saved?.generation === generation && validID(saved.id) ? saved.id : undefined;
+      return saved?.generation === generation && validBackendID(saved.id) ? saved.id : undefined;
     },
     async set(id) {
-      if (!validID(id)) return;
+      if (!validBackendID(id)) return;
       await writePrivate(fileDirectory, file, { generation, id });
     }
   };
