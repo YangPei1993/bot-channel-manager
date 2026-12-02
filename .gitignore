@@ -1,0 +1,8 @@
+.build/
+dist/
+.DS_Store
+node_modules/
+.env
+.env.*
+workspace.json
+*.log

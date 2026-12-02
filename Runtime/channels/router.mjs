@@ -1,0 +1,108 @@
+import { spawn } from "node:child_process";
+import { pausedReply } from "./policy.mjs";
+
+export function splitText(text, limit = 3500) {
+  const replies = [];
+  let chunk = "";
+  for (const character of text) {
+    if (chunk.length + character.length > limit) {
+      replies.push(chunk);
+      chunk = "";
+    }
+    chunk += character;
+  }
+  if (chunk) replies.push(chunk);
+  return replies;
+}
+
+export function runCommand(config, prompt, stopSignal) {
+  const { command, promptVia, timeoutMs } = config.generic;
+  const args = promptVia === "stdin"
+    ? command.slice(1) : command.slice(1).map(argument => argument.replaceAll("{prompt}", () => prompt));
+  const signal = AbortSignal.any([stopSignal, AbortSignal.timeout(timeoutMs)]);
+  return new Promise((resolve, reject) => {
+    const child = spawn(command[0], args, {
+      cwd: config.workDir,
+      shell: false,
+      signal,
+      stdio: ["pipe", "pipe", "ignore"]
+    });
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => {
+      output += chunk.slice(0, Math.max(0, 24_000 - output.length));
+    });
+    child.stdin.on("error", () => {});
+    child.on("error", reject);
+    child.on("close", code => {
+      if (code === 0 && output.trim()) resolve(output.trim());
+      else reject(new Error("AI 后端未返回有效回复。"));
+    });
+    child.stdin.end(promptVia === "stdin" ? prompt : undefined);
+  });
+}
+
+export function createRouter(config, signal, log, execute = runCommand) {
+  const allowed = new Set(config.allowedUsers);
+  const processed = new Set();
+  const notified = new Set();
+  const pending = [];
+  let active = false;
+
+  function remember(set, key) {
+    if (set.has(key)) return false;
+    if (set.size === 2048) set.delete(set.values().next().value);
+    set.add(key);
+    return true;
+  }
+
+  async function reply(message, text) {
+    if (signal.aborted) return;
+    try {
+      await message.reply(text);
+    } catch {
+      if (!signal.aborted) log("回复发送失败，请检查机器人发消息的权限与网络。");
+    }
+  }
+
+  async function drain() {
+    if (active) return;
+    active = true;
+    try {
+      while (pending.length && !signal.aborted) {
+        const message = pending.shift();
+        let answer;
+        try {
+          answer = await execute(config, message.text, signal);
+        } catch {
+          if (signal.aborted) break;
+          log("AI 后端执行失败，请检查机器人配置、授权和运行状态。");
+          answer = "AI 暂时无法回答，请让管理员检查后端配置。";
+        }
+        await reply(message, answer);
+      }
+    } finally {
+      active = false;
+    }
+  }
+
+  return function accept(message) {
+    if (signal.aborted || !message.text?.trim() ||
+        !message.key || !message.user || !remember(processed, message.key)) return;
+    if (config.access === "disabled") {
+      void reply(message, pausedReply(config.disabledReply));
+      return;
+    }
+    if (config.access === "allowlist" && !allowed.has(message.user)) {
+      if (message.private && remember(notified, message.user)) {
+        void reply(message, "当前账号尚未加入白名单。你的用户 ID 为 " + message.user + "。");
+      }
+      return;
+    }
+    if (pending.length >= 24) {
+      void reply(message, "当前请求较多，请稍后再试。");
+      return;
+    }
+    pending.push(message);
+    void drain();
+  };
+}

@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import testFramework from "node:test";
+import { connectFeishu } from "../Runtime/channels/feishu.mjs";
+import { createRouter, runCommand, splitText } from "../Runtime/channels/router.mjs";
+import { connectSlack } from "../Runtime/channels/slack.mjs";
+import { runTelegram } from "../Runtime/channels/telegram.mjs";
+
+const { test } = testFramework;
+const moduleRoot = process.env.BOT_CHANNEL_MODULE_ROOT
+  ?? join(homedir(), "Library/Application Support/WeComBotManager/runtime/node_modules");
+const disabledReply = '已暂停，稍后再试。\n自定义内容包含 "$&" 和 `引号`。';
+
+test("共享权限档位、去重及未知用户仅在私聊收到提示", async () => {
+  for (const access of ["everyone", "allowlist", "disabled"]) {
+    const prompted = [];
+    const replies = [];
+    const processed = createRouter({ access, allowedUsers: ["known"], disabledReply }, new AbortController().signal, () => {},
+      async (config, text) => {
+        prompted.push(text);
+        return "reply " + text;
+      });
+    const event = (key, user, privateChat) => ({
+      key, user, private: privateChat, text: key, reply: async text => { replies.push(text); }
+    });
+    processed(event("one", "known", true));
+    processed(event("one", "known", true));
+    processed(event("two", "unknown", false));
+    processed(event("three", "unknown", true));
+    processed(event("four", "unknown", true));
+    await delay(1);
+    assert.deepEqual(prompted, {
+      everyone: ["one", "two", "three", "four"], allowlist: ["one"], disabled: []
+    }[access]);
+    assert.equal(replies.filter(text => text.includes("尚未加入白名单")).length, access === "allowlist" ? 1 : 0);
+    if (access === "disabled") assert.deepEqual(replies, Array(4).fill(disabledReply));
+  }
+});
+
+test("没有填写自定义提示时使用默认提示", async () => {
+  let answer;
+  const stopped = createRouter({ access: "disabled", allowedUsers: [], disabledReply: " \n " },
+    new AbortController().signal, assert.fail, assert.fail);
+  stopped({ key: "pause", user: "known", text: "hello", reply: async text => { answer = text; } });
+  assert.equal(answer, "当前机器人已暂停 AI 回复，请稍后再试。");
+});
+
+test("自定义 CLI 的字面参数与多字节消息", async () => {
+  const signal = new AbortController().signal;
+  const prompt = "你好，$& $(no-execution)";
+  assert.equal(await runCommand({
+    workDir: tmpdir(),
+    generic: { command: [process.execPath, "-e", "process.stdout.write(process.argv[1])", "--", "{prompt}"],
+      promptVia: "arg", timeoutMs: 2000 }
+  }, prompt, signal), prompt);
+  assert.deepEqual(splitText("文🚀字", 2), ["文", "🚀", "字"]);
+});
+
+test("飞书只接收单聊及群聊提及，并引用原消息回复", async () => {
+  const channel = new EventEmitter();
+  const options = [];
+  const sent = [];
+  const events = [];
+  channel.connect = async () => {};
+  channel.disconnect = async () => {};
+  channel.botIdentity = { openId: "bot" };
+  channel.send = async (...args) => { sent.push(args); };
+  const disconnect = await connectFeishu(
+    { credentials: { id: "cli_test", secret: "dummy" } },
+    { accept: event => events.push(event), signal: new AbortController().signal,
+      status: value => options.push(value), log: assert.fail },
+    { createLarkChannel: config => { options.push(config.policy); return channel; },
+      Domain: { Feishu: 0 }, LoggerLevel: { fatal: 0 } }
+  );
+  const message = { rawContentType: "text", chatId: "g", messageId: "m", senderId: "u", content: "问答",
+    raw: { sender: { sender_type: "user" } } };
+  channel.emit("message", { ...message, chatType: "group", mentionedBot: false });
+  channel.emit("message", { ...message, chatType: "group", mentionedBot: true });
+  channel.emit("message", { ...message, chatType: "p2p", senderId: "bot" });
+  channel.emit("message", { ...message, chatType: "p2p", raw: { sender: { sender_type: "app" } } });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].text, "问答");
+  await events[0].reply("你好");
+  assert.deepEqual(sent, [["g", { text: "你好" }, { replyTo: "m" }]]);
+  assert.deepEqual(options, [{ requireMention: true, dmMode: "open", respondToMentionAll: false }, "connected"]);
+  await disconnect();
+});
+
+test("Slack 先确认事件、过滤普通群聊和自身消息，再在原线程回复", async () => {
+  const order = [];
+  const received = [];
+  const replies = [];
+  const socket = new EventEmitter();
+  socket.start = async () => { socket.emit("connected"); };
+  socket.disconnect = async () => {};
+  const disconnect = await connectSlack(
+    { credentials: { secret: "xoxb-test", appToken: "xapp-test" } },
+    { accept: message => { order.push("route"); received.push(message); }, signal: new AbortController().signal,
+      status: status => order.push(status), log: assert.fail },
+    {
+      SocketModeClient: class { constructor() { return socket; } },
+      WebClient: class {
+        auth = { test: async () => ({ user_id: "UBOT", team_id: "T" }) };
+        chat = { postMessage: async message => { replies.push(message); } };
+      }
+    }
+  );
+  const base = { user: "USER", text: "hello", ts: "123.45", thread_ts: "123", channel: "C123" };
+  const send = (kind, event, team = "T") => socket.emit("slack_event", {
+    type: "events_api", body: { team_id: team, event: { ...event, type: kind } },
+    ack: async () => { order.push("ack"); }
+  });
+  send("message", base);
+  send("app_mention", { ...base, text: "<@UBOT> hello" });
+  send("app_mention", { ...base, text: "<@UBOT> other workspace" }, "OTHER");
+  send("message", { ...base, channel: "D123", user: "UBOT" });
+  await delay(1);
+  assert.deepEqual(order, ["connected", "ack", "ack", "ack", "ack", "route"]);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].text, "hello");
+  await received[0].reply("answer");
+  assert.equal(replies[0].channel, "C123");
+  assert.equal(replies[0].thread_ts, "123");
+  await disconnect();
+});
+
+test("Telegram 长轮询、群聊匹配以及原消息回复", async () => {
+  const stop = new AbortController();
+  const events = [];
+  const requests = [];
+  const statuses = [];
+  let polling = 0;
+  const message = { from: { id: 32 }, chat: { id: -45, type: "supergroup" }, message_id: 19 };
+  const fetchAPI = async (url, options) => {
+    const method = url.split("/").at(-1);
+    const data = JSON.parse(options.body);
+    requests.push({ method, data });
+    if (method === "getMe") return Response.json({ ok: true, result: { id: 1, username: "TestBot" } });
+    if (method === "sendMessage") return Response.json({ ok: true, result: {} });
+    if (polling++ > 0) {
+      await events[0].reply("answer");
+      stop.abort();
+      return Response.json({ ok: true, result: [] });
+    }
+    return Response.json({ ok: true, result: [
+      { update_id: 1, message: { ...message, text: "@TestBotOther ignored" } },
+      { update_id: 2, message: { ...message, text: "@TestBot hello" } },
+      { update_id: 3, message: { ...message, text: "@TestBot self", from: { id: 1, is_bot: true } } }
+    ] });
+  };
+  await runTelegram({ credentials: { secret: "123:dummy" } },
+    { signal: stop.signal, accept: message => events.push(message), log: assert.fail,
+      status: status => statuses.push(status) }, fetchAPI);
+  assert.deepEqual(statuses, ["connected"]);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].text, "hello");
+  assert.equal(requests.filter(r => r.method === "getUpdates")[1].data.offset, 4);
+  const reply = requests.find(r => r.method === "sendMessage").data;
+  assert.equal(reply.chat_id, -45);
+  assert.equal(reply.reply_parameters.message_id, 19);
+});
+
+for (const access of ["everyone", "allowlist", "disabled"]) {
+  test("企微使用已安装的通用桥接验证 " + access, { timeout: 7000 }, async () => {
+    const require = createRequire(join(moduleRoot, "resolve.cjs"));
+    const { WebSocketServer } = require("ws");
+    const dir = await mkdtemp(join(tmpdir(), "wecom-routing-test-"));
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    const sockets = new Set();
+    let bridge;
+    let timeout;
+    try {
+      await once(server, "listening");
+      const configuration = join(dir, "channel.json");
+      await writeFile(configuration, JSON.stringify({
+        logLevel: "error",
+        disabledReply,
+        bots: [{
+          id: "test", botId: "test", secret: "not-a-secret", adapter: "generic",
+          allowedUsers: access === "everyone" ? ["*"] : access === "allowlist" ? ["known"] : [],
+          wsUrl: "ws://127.0.0.1:" + server.address().port,
+          generic: { command: ["/bin/cat"], promptVia: "stdin" }
+        }]
+      }), { mode: 0o600 });
+      const answer = new Promise((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error("企微模拟连接未返回回复。")), 5000);
+        server.on("connection", socket => {
+          sockets.add(socket);
+          socket.on("message", payload => {
+            const frame = JSON.parse(payload);
+            const requestID = frame.headers.req_id;
+            socket.send(JSON.stringify({ headers: { req_id: requestID }, errcode: 0 }));
+            if (frame.cmd === "aibot_subscribe") {
+              socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "msg" },
+                body: { msgid: "msg", chattype: "single", from: { userid: "unknown" },
+                  msgtype: "text", text: { content: "hello" } } }));
+            }
+            if (frame.body?.stream?.finish) resolve(frame.body.stream.content);
+            if (frame.cmd === "aibot_send_msg") resolve(frame.body?.markdown?.content);
+          });
+        });
+      });
+      bridge = spawn(process.execPath,
+        [fileURLToPath(new URL("../Runtime/wecom-entry.mjs", import.meta.url)),
+          join(moduleRoot, "wecom-agent-bridge/dist/index.js"), access, "start", "--config", configuration],
+        { stdio: "ignore" });
+      const result = await answer;
+      if (access === "everyone") assert.equal(result, "hello");
+      else if (access === "disabled") assert.equal(result, disabledReply);
+      else assert.match(result, /没有使用这个 bot 的权限/);
+    } finally {
+      clearTimeout(timeout);
+      bridge?.kill("SIGTERM");
+      for (const connection of sockets) connection.terminate();
+      server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

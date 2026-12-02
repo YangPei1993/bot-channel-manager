@@ -1,0 +1,78 @@
+<div align="center">
+  <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
+  <h1>机器人渠道管理</h1>
+  <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
+  <p>macOS · SwiftUI · MIT</p>
+</div>
+
+在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
+
+![使用演示数据的管理界面，展示 Telegram 渠道的自定义停用提示](docs/images/channel-settings.png)
+
+## 快速开始
+
+需要 **macOS 14 或更高版本**、**Swift 6**（例如 Xcode 16 的命令行工具）和 **Node.js 24 或更高版本**，并可在终端使用 `npm`。
+
+```bash
+git clone https://github.com/YangPei1993/bot-channel-manager.git
+cd bot-channel-manager
+./script/install.sh
+```
+
+脚本按锁定版本安装 Node 依赖，构建并打开 `~/Applications/WeComBotManager.app`。随后可以从访达打开「机器人渠道管理」。
+
+1. 在「机器人」中添加或选择 AI 后端。使用 OpenMausBot 时，选择已有机器人或频道，并在 OpenMausBot 里批准「授权发消息」。Codex 使用本机 CLI 的登录状态。
+2. 点左下角「添加」选择渠道，绑定后端并填入平台凭证。
+3. 在「访问权限」里选调用范围，点击「保存」和「启动」。状态变为「已连接」后，用平台客户端发一条文字消息测试回复。
+
+## 渠道配置
+
+| 渠道 | 本工具所需凭证 | 平台侧设置 |
+| --- | --- | --- |
+| 企业微信 | Bot ID、Secret | 使用智能机器人的 API 长连接。也可在本工具中扫码新建。[企微智能机器人 SDK](https://github.com/WecomTeam/aibot-node-sdk) |
+| 飞书 | App ID、App Secret | 启用应用机器人，通过长连接订阅 `im.message.receive_v1`。授予接收私聊和群聊提及、以应用身份发消息的权限，然后发布版本。[飞书长连接配置](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case) |
+| Telegram | Bot Token | 在 BotFather 创建机器人。本工具使用 `getUpdates` 长轮询，同一个机器人需停用已有 Webhook 或其他轮询接收端。[Telegram Bot API](https://core.telegram.org/bots/api#getupdates) |
+| Slack | Bot Token（`xoxb-`）、App Token（`xapp-`） | 启用 Socket Mode，给 App Token 授予 `connections:write`，给 Bot 授予 `chat:write`、`im:history`、`app_mentions:read`。订阅 `app_mention` 和 `message.im`，安装应用到工作区。要支持私聊，在 App Home 启用消息标签。[Slack Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) |
+
+飞书、Telegram 和 Slack 支持私聊及群内 `@机器人` 的文字消息。Telegram 还支持回复机器人的消息，Slack 的群聊回复留在原线程。校验配置会检查凭证格式、依赖和后端参数，实际收发请通过平台客户端验证。
+
+## 权限与暂停提示
+
+| 权限 | 收到消息后的行为 |
+| --- | --- |
+| 允许所有用户 | 任何能给当前渠道机器人发消息的用户都能调用绑定的 AI。 |
+| 仅允许指定用户 | 只有名单中的用户可以调用 AI。用户可先私聊机器人获取自己的白名单 ID。旧配置沿用已有名单。 |
+| 禁止调用 AI | 渠道保持在线，按原会话发送固定提示，不启动 AI 后端。可以填写多行「自动提示语」，留空时使用默认文本。 |
+
+例如，维护时设置「机器人正在维护，请稍后再试。紧急事项请联系值班同事。」保存后重新启动当前渠道即可生效。
+
+## AI 后端
+
+- **OpenMausBot** 复用应用里已配置的机器人或频道，每条消息创建一个独立任务。
+- **Codex** 可填写可执行文件、模型和工作目录。预设以只读模式运行。
+- **自定义 CLI** 每行填写一个命令参数。消息可以走标准输入，或通过参数中的 `{prompt}` 传入。程序的标准输出用作回复。
+
+```mermaid
+flowchart LR
+    Message[企业微信 / 飞书 / Telegram / Slack] --> Channel[渠道连接]
+    Channel --> Policy{访问权限}
+    Policy -->|允许调用| Backend[OpenMausBot / Codex / 自定义 CLI]
+    Policy -->|停止 AI| Notice[自定义提示语]
+    Backend --> Reply[回复原会话]
+    Notice --> Reply
+```
+
+## 本地数据与开发
+
+应用运行时才会收发消息。渠道配置和凭证保存在 `~/Library/Application Support/WeComBotManager/workspace.json`，文件权限为 `0600`。OpenMausBot 的聊天授权由其 CLI 保存在 macOS 钥匙串。README 截图使用单独的演示工作区。
+
+```bash
+swift build
+./script/build_and_run.sh
+BOT_CHANNEL_MODULE_ROOT="$HOME/Library/Application Support/WeComBotManager/runtime/node_modules" \
+  node --test Tests/channels.test.mjs
+```
+
+测试覆盖权限判断、停用回复、字面命令参数、飞书/Telegram/Slack 消息路由，以及企微通用适配器的回环收发。
+
+本项目采用 [MIT 许可证](LICENSE)。运行时依赖遵循各自的许可证。
