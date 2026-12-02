@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import testFramework from "node:test";
 import { agentArguments, parseAgentOutput, replyFromAgent } from "../Runtime/agents.mjs";
 import { resetReply, sequenceConversation } from "../Runtime/channels/conversations.mjs";
+import { wecomCommandPrompt } from "../Runtime/channels/wecom-commands.mjs";
 import { connectFeishu } from "../Runtime/channels/feishu.mjs";
 import { createRouter, runCommand, splitText } from "../Runtime/channels/router.mjs";
 import { connectSlack } from "../Runtime/channels/slack.mjs";
@@ -106,6 +107,20 @@ test("自定义 CLI 的字面参数与多字节消息", async () => {
       promptVia: "arg", timeoutMs: 2000 }
   }, prompt, signal), prompt);
   assert.deepEqual(splitText("文🚀字", 2), ["文", "🚀", "字"]);
+});
+
+test("企微群里的纯 @ 提及可跟 /new，普通消息保持原样", () => {
+  assert.equal(wecomCommandPrompt("@Test Bot /new", "group"), "/new");
+  assert.equal(wecomCommandPrompt("@同事 @示例 Bot\u2005/new", "group"), "/new");
+  assert.equal(wecomCommandPrompt("＠示例机器人\n/new", "group"), "/new");
+  for (const text of [
+    "@Test Bot /new 后请继续", "请解释 /new", "@Test Bot 查看 https://example.com /new", "@ /new",
+    "@Test Bot\n请解释 /new",
+  ]) {
+    assert.equal(wecomCommandPrompt(text, "group"), text);
+  }
+  assert.equal(wecomCommandPrompt("@Test Bot /new", "single"), "@Test Bot /new");
+  assert.equal(wecomCommandPrompt("/new", "group"), "/new");
 });
 
 test("同一聊天延续，会话按闲置时间、手动重开和聊天范围隔离", async () => {
@@ -306,7 +321,7 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
               if (requestID === "msg" && access === "everyone" && reply === "hello") {
                 socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "reset" },
                   body: { msgid: "reset", chattype: "group", chatid: "group",
-                    from: { userid: "unknown" }, msgtype: "text", text: { content: "/new" } } }));
+                    from: { userid: "unknown" }, msgtype: "text", text: { content: "@Test Bot /new" } } }));
               } else resolve(reply);
             }
             if (frame.cmd === "aibot_send_msg") resolve(frame.body?.markdown?.content);

@@ -7,6 +7,7 @@ const [entry, access, ...args] = process.argv.slice(2);
 
 function patchBridge(url, edits) {
   const conversationModule = new URL("./channels/conversations.mjs", import.meta.url).href;
+  const commandsModule = new URL("./channels/wecom-commands.mjs", import.meta.url).href;
   registerHooks({
     load(moduleURL, context, nextLoad) {
       const loaded = nextLoad(moduleURL, context);
@@ -22,7 +23,8 @@ function patchBridge(url, edits) {
         ...loaded,
         source: source.replace(/^(?:#![^\n]*\n)?/, header => header
           + "import { sequenceConversation as bridgeSequence, resetReply as bridgeResetReply } from "
-          + JSON.stringify(conversationModule) + ";\n")
+          + JSON.stringify(conversationModule) + ";\n"
+          + "import { wecomCommandPrompt } from " + JSON.stringify(commandsModule) + ";\n")
       };
     }
   });
@@ -30,7 +32,7 @@ function patchBridge(url, edits) {
 
 const conversationEdits = [
   [/prompt,\s*sessionId: msg\.replyContext\.chatid,/g,
-    "prompt, rawPrompt: msg.prompt, sessionId: msg.replyContext.chatid,"],
+    "prompt, rawPrompt: wecomCommandPrompt(msg.prompt, msg.replyContext.chattype), sessionId: msg.replyContext.chatid,"],
   [/this\.run\(args, msg\.workDir \?\? this\.opts\.workDir, msg\.prompt\)/g,
     "bridgeSequence(this.opts.context, msg.sessionId, msg.rawPrompt ?? msg.prompt, (environment, reset) => "
       + 'reset ? { code: 0, stdout: bridgeResetReply, stderr: "" } '
