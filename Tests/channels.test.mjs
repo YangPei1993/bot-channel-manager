@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import testFramework from "node:test";
+import { resetReply, sequenceConversation } from "../Runtime/channels/conversations.mjs";
 import { connectFeishu } from "../Runtime/channels/feishu.mjs";
 import { createRouter, runCommand, splitText } from "../Runtime/channels/router.mjs";
 import { connectSlack } from "../Runtime/channels/slack.mjs";
@@ -61,6 +62,59 @@ test("自定义 CLI 的字面参数与多字节消息", async () => {
       promptVia: "arg", timeoutMs: 2000 }
   }, prompt, signal), prompt);
   assert.deepEqual(splitText("文🚀字", 2), ["文", "🚀", "字"]);
+});
+
+test("同一聊天延续，会话按闲置时间、手动重开和聊天范围隔离", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "channel-session-test-"));
+  const hour = 3_600_000;
+  const context = { directory, scope: "one-channel", expiryHours: 2 };
+  const turn = (at, chat = "chat", prompt = "message", scope = context) =>
+    sequenceConversation(scope, chat, prompt, (env, reset) => ({
+      key: env.BOT_CHANNEL_SESSION_KEY, reset
+    }), () => at);
+  try {
+    const first = await turn(0);
+    assert.equal((await turn(hour)).key, first.key);
+    assert.equal((await turn(2 * hour)).key, first.key);
+    const expired = await turn(4 * hour);
+    assert.notEqual(expired.key, first.key);
+    const reset = await turn(4 * hour + 1, "chat", "/new");
+    assert.equal(reset.reset, true);
+    assert.notEqual(reset.key, expired.key);
+    assert.equal((await turn(4 * hour + 2)).key, reset.key);
+    assert.notEqual((await turn(4 * hour + 2, "other-chat")).key, reset.key);
+    assert.notEqual((await turn(4 * hour + 2, "chat", "message", { ...context, scope: "another-channel" })).key,
+      reset.key);
+    assert.equal((await turn(40 * hour, "chat", "message", { ...context, expiryHours: 0 })).key, reset.key);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("同一会话的并发消息按顺序执行，重开后不会调用 CLI", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "channel-order-test-"));
+  const context = { directory, scope: "same", expiryHours: 0 };
+  const order = [];
+  try {
+    const keys = await Promise.all([
+      sequenceConversation(context, "chat", "first", async env => {
+        await delay(8);
+        order.push("first");
+        return env.BOT_CHANNEL_SESSION_KEY;
+      }),
+      sequenceConversation(context, "chat", "second", env => {
+        order.push("second");
+        return env.BOT_CHANNEL_SESSION_KEY;
+      })
+    ]);
+    assert.deepEqual(order, ["first", "second"]);
+    assert.equal(keys[0], keys[1]);
+    const config = { workDir: directory, generic: { context, command: ["/no-backend-needed"], promptVia: "stdin",
+      timeoutMs: 3000 } };
+    assert.equal(await runCommand(config, "/new", new AbortController().signal, "chat"), resetReply);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("飞书只接收单聊及群聊提及，并引用原消息回复", async () => {
@@ -186,7 +240,8 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
           id: "test", botId: "test", secret: "not-a-secret", adapter: "generic",
           allowedUsers: access === "everyone" ? ["*"] : access === "allowlist" ? ["known"] : [],
           wsUrl: "ws://127.0.0.1:" + server.address().port,
-          generic: { command: ["/bin/cat"], promptVia: "stdin" }
+          generic: { command: ["/bin/cat"], promptVia: "stdin",
+            context: { directory: dir, scope: "wecom-fixture", expiryHours: 24 } }
         }]
       }), { mode: 0o600 });
       const answer = new Promise((resolve, reject) => {
@@ -202,7 +257,14 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
                 body: { msgid: "msg", chattype: "single", from: { userid: "unknown" },
                   msgtype: "text", text: { content: "hello" } } }));
             }
-            if (frame.body?.stream?.finish) resolve(frame.body.stream.content);
+            if (frame.body?.stream?.finish) {
+              const reply = frame.body.stream.content;
+              if (requestID === "msg" && access === "everyone" && reply === "hello") {
+                socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "reset" },
+                  body: { msgid: "reset", chattype: "group", chatid: "group",
+                    from: { userid: "unknown" }, msgtype: "text", text: { content: "/new" } } }));
+              } else resolve(reply);
+            }
             if (frame.cmd === "aibot_send_msg") resolve(frame.body?.markdown?.content);
           });
         });
@@ -212,7 +274,7 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
           join(moduleRoot, "wecom-agent-bridge/dist/index.js"), access, "start", "--config", configuration],
         { stdio: "ignore" });
       const result = await answer;
-      if (access === "everyone") assert.equal(result, "hello");
+      if (access === "everyone") assert.equal(result, resetReply);
       else if (access === "disabled") assert.equal(result, disabledReply);
       else assert.match(result, /没有使用这个 bot 的权限/);
     } finally {

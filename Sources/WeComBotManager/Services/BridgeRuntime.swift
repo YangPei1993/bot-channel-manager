@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 struct BridgeRuntime {
     static let home = FileManager.default.homeDirectoryForCurrentUser
@@ -61,6 +62,9 @@ struct BridgeRuntime {
         guard channel.hasCredential else {
             throw WorkspaceError.message("请填写\(channel.platform.title)的全部连接凭证。")
         }
+        guard channel.expiryHours.isFinite, channel.expiryHours >= 0 else {
+            throw WorkspaceError.message("会话过期时间须为非负小时数。")
+        }
 
         let defaultDirectory = directory.appending(path: "work")
         try makeDirectory(defaultDirectory)
@@ -98,7 +102,14 @@ struct BridgeRuntime {
             input = profile.inputMode
         }
 
-        let generic: [String: Any] = ["command": command, "promptVia": input.rawValue, "timeoutMs": 810_000]
+        let contextIdentity = [channel.id.uuidString, channel.connectionKey, profile.id.uuidString].joined(separator: "\n")
+        let contextScope = SHA256.hash(data: Data(contextIdentity.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let generic: [String: Any] = [
+            "command": command, "promptVia": input.rawValue, "timeoutMs": 810_000,
+            "context": ["scope": contextScope, "directory": directory.appending(path: "sessions").path,
+                        "expiryHours": channel.expiryHours]
+        ]
         if channel.platform != .wecom {
             return [
                 "platform": channel.platform.rawValue,

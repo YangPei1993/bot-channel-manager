@@ -80,7 +80,7 @@ struct BotEditor: View {
                 ForEach(TargetType.allCases) { type in Text(type.title).tag(type) }
             }
             TextField("机器人或频道", text: $profile.target)
-            Text("每条企微消息会在选定目标下创建一个独立任务。")
+            Text("同一聊天会继续使用已有会话，不同聊天各有独立上下文。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

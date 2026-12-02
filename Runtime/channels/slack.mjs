@@ -34,8 +34,10 @@ export async function connectSlack(config, context, sdk) {
       const marker = "<@" + identity.user_id + ">";
       if (!privateChat && (event.type !== "app_mention" || !event.text.includes(marker))) return;
 
+      const thread = event.thread_ts ?? (privateChat ? null : event.ts);
       accept({
         key: workspace + ":" + event.channel + ":" + event.ts,
+        conversation: JSON.stringify([event.channel, thread]),
         user: event.user,
         private: privateChat,
         text: event.text.replaceAll(marker, "").trim(),
@@ -43,7 +45,7 @@ export async function connectSlack(config, context, sdk) {
           for (const chunk of splitText(answer)) {
             await web.chat.postMessage({
               channel: event.channel,
-              thread_ts: event.thread_ts ?? (privateChat ? undefined : event.ts),
+              thread_ts: thread ?? undefined,
               text: chunk,
               mrkdwn: false,
               unfurl_links: false,

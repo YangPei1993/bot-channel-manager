@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
   <h1>机器人渠道管理</h1>
   <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
-  <p>macOS · SwiftUI · MIT</p>
+  <p>macOS · SwiftUI · 1.3 · MIT</p>
 </div>
 
 在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
@@ -46,17 +46,25 @@ cd bot-channel-manager
 
 例如，维护时设置「机器人正在维护，请稍后再试。紧急事项请联系值班同事。」保存后重新启动当前渠道即可生效。
 
+## 会话上下文
+
+OpenMausBot 和 Codex 会延续同一聊天的上下文。不同渠道、聊天和平台提供的独立话题各自维护会话，重启应用后可继续使用。1.3 的会话关联从升级后的第一条新消息开始建立。
+
+- 在「渠道 → 会话」设置「闲置过期时间（小时）」，保存后重启该渠道。默认是 **24 小时**，达到设定时长后，下一条消息会自动新开会话。
+- 设为 **0** 可关闭自动过期。单独发送 `/new` 会立即重置当前聊天，下一条消息从新会话开始。Telegram 群里也可用 `/new@机器人用户名`。
+
 ## AI 后端
 
-- **OpenMausBot** 复用应用里已配置的机器人或频道，每条消息创建一个独立任务。
+- **OpenMausBot** 复用应用里已配置的机器人或频道，接续当前聊天对应的任务会话。
 - **Codex** 可填写可执行文件、模型和工作目录。预设以只读模式运行。
-- **自定义 CLI** 每行填写一个命令参数。消息可以走标准输入，或通过参数中的 `{prompt}` 传入。程序的标准输出用作回复。
+- **自定义 CLI** 每行填写一个命令参数。消息可以走标准输入，或通过参数中的 `{prompt}` 传入。程序可读取环境变量 `BOT_CHANNEL_SESSION_KEY` 来关联自己的上下文，标准输出用作回复。
 
 ```mermaid
 flowchart LR
     Message[企业微信 / 飞书 / Telegram / Slack] --> Channel[渠道连接]
     Channel --> Policy{访问权限}
-    Policy -->|允许调用| Backend[OpenMausBot / Codex / 自定义 CLI]
+    Policy -->|允许调用| Session[续接或新开当前聊天会话]
+    Session --> Backend[OpenMausBot / Codex / 自定义 CLI]
     Policy -->|停止 AI| Notice[自定义提示语]
     Backend --> Reply[回复原会话]
     Notice --> Reply
@@ -64,7 +72,7 @@ flowchart LR
 
 ## 本地数据与开发
 
-应用运行时才会收发消息。渠道配置和凭证保存在 `~/Library/Application Support/WeComBotManager/workspace.json`，文件权限为 `0600`。OpenMausBot 的聊天授权由其 CLI 保存在 macOS 钥匙串。README 截图使用单独的演示工作区。
+应用运行时才会收发消息。渠道配置和凭证保存在 `~/Library/Application Support/WeComBotManager/workspace.json`，文件权限为 `0600`。同目录下的 `sessions/` 保存会话关联。OpenMausBot 的聊天授权由其 CLI 保存在 macOS 钥匙串。README 截图使用单独的演示工作区。
 
 ```bash
 swift build
@@ -73,6 +81,6 @@ BOT_CHANNEL_MODULE_ROOT="$HOME/Library/Application Support/WeComBotManager/runti
   node --test Tests/channels.test.mjs
 ```
 
-测试覆盖权限判断、停用回复、字面命令参数、飞书/Telegram/Slack 消息路由，以及企微通用适配器的回环收发。
+测试覆盖权限判断、停用回复、会话隔离和闲置过期、`/new`、各平台的消息路由，以及企微通用适配器的回环收发。
 
 本项目采用 [MIT 许可证](LICENSE)。运行时依赖遵循各自的许可证。

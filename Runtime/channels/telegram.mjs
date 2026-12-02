@@ -56,11 +56,13 @@ export async function runTelegram(config, context, fetchAPI = fetch) {
         const privateChat = message.chat.type === "private";
         const isGroup = ["group", "supergroup"].includes(message.chat.type);
         if (!privateChat && !isGroup) continue;
-        const addressed = message.text.search(mention) !== -1 || message.reply_to_message?.from?.id === bot.id;
+        const reset = message.text.trim().toLowerCase() === "/new@" + bot.username.toLowerCase();
+        const addressed = reset || message.text.search(mention) !== -1 || message.reply_to_message?.from?.id === bot.id;
         if (!privateChat && !addressed) continue;
-        const text = message.text.replaceAll(mention, value => value.startsWith("@") ? "" : value[0]).trim();
+        const text = reset ? "/new" : message.text.replaceAll(mention, value => value.startsWith("@") ? "" : value[0]).trim();
         accept({
           key: String(update.update_id),
+          conversation: JSON.stringify([message.chat.id, message.is_topic_message ? message.message_thread_id : null]),
           user: String(message.from.id),
           private: privateChat,
           text,

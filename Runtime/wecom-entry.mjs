@@ -4,35 +4,56 @@ import { pathToFileURL } from "node:url";
 import { pausedReply } from "./channels/policy.mjs";
 
 const [entry, access, ...args] = process.argv.slice(2);
-function patchBridge(url, pattern, replacement) {
+
+function patchBridge(url, edits) {
+  const conversationModule = new URL("./channels/conversations.mjs", import.meta.url).href;
   registerHooks({
     load(moduleURL, context, nextLoad) {
       const loaded = nextLoad(moduleURL, context);
       if (moduleURL !== url) return loaded;
-      const source = typeof loaded.source === "string" ? loaded.source : Buffer.from(loaded.source).toString("utf8");
-      if ([...source.matchAll(pattern)].length !== 1) {
-        throw new Error("企微桥接版本与当前访问权限不兼容。");
+      let source = typeof loaded.source === "string" ? loaded.source : Buffer.from(loaded.source).toString("utf8");
+      for (const [pattern, replacement] of edits) {
+        if ([...source.matchAll(pattern)].length !== 1) {
+          throw new Error("企微桥接版本与当前会话设置不兼容。");
+        }
+        source = source.replace(pattern, () => replacement);
       }
       return {
         ...loaded,
-        source: source.replace(pattern, () => replacement)
+        source: source.replace(/^(?:#![^\n]*\n)?/, header => header
+          + "import { sequenceConversation as bridgeSequence, resetReply as bridgeResetReply } from "
+          + JSON.stringify(conversationModule) + ";\n")
       };
     }
   });
 }
 
+const conversationEdits = [
+  [/prompt,\s*sessionId: msg\.replyContext\.chatid,/g,
+    "prompt, rawPrompt: msg.prompt, sessionId: msg.replyContext.chatid,"],
+  [/this\.run\(args, msg\.workDir \?\? this\.opts\.workDir, msg\.prompt\)/g,
+    "bridgeSequence(this.opts.context, msg.sessionId, msg.rawPrompt ?? msg.prompt, (environment, reset) => "
+      + 'reset ? { code: 0, stdout: bridgeResetReply, stderr: "" } '
+      + ": this.run(args, msg.workDir ?? this.opts.workDir, msg.prompt, environment))"],
+  [/run\(args, cwd, stdinText\) \{\s*return new Promise\(\(resolve, reject\) => \{\s*const child = spawn2\(args\[0\], args\.slice\(1\), \{\s*cwd,\s*env: \{ \.\.\.process\.env,/g,
+    "run(args, cwd, stdinText, environment) { return new Promise((resolve, reject) => { "
+      + "const child = spawn2(args[0], args.slice(1), { cwd, env: { ...environment,"]
+];
+
 process.argv.splice(1, process.argv.length - 1, entry, ...args);
 try {
   const url = pathToFileURL(await realpath(entry)).href;
-  // 上游 0.1.0 仅支持白名单。起进程时只扩展当前所选模式。
+  // 在固定版本的企微桥接里保留原始消息和会话标识。
+  const edits = [...conversationEdits];
   if (access === "everyone") {
-    patchBridge(url, /if \(!this\.allowedUsers\.includes\(userid\)\) \{/g,
-      'if (!this.allowedUsers.includes("*") && !this.allowedUsers.includes(userid)) {');
+    edits.push([/if \(!this\.allowedUsers\.includes\(userid\)\) \{/g,
+      'if (!this.allowedUsers.includes("*") && !this.allowedUsers.includes(userid)) {']);
   } else if (access === "disabled") {
     const config = JSON.parse(await readFile(args.at(-1), "utf8"));
-    const denial = /await orchestrator\.finish\(\s*\x60\\u26D4[^\x60]*allowedUsers[^\x60]*\x60\s*\);/g;
-    patchBridge(url, denial, "await orchestrator.finish(" + JSON.stringify(pausedReply(config.disabledReply)) + ");");
+    edits.push([/await orchestrator\.finish\(\s*\x60\\u26D4[^\x60]*allowedUsers[^\x60]*\x60\s*\);/g,
+      "await orchestrator.finish(" + JSON.stringify(pausedReply(config.disabledReply)) + ");"]);
   }
+  patchBridge(url, edits);
   await import(url);
 } catch {
   console.error("配置错误：无法启动企微桥接，请核对已安装的桥接版本。");

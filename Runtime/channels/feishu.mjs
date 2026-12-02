@@ -21,6 +21,7 @@ export async function connectFeishu(config, context, sdk) {
     if (!privateChat && (message.chatType !== "group" || !message.mentionedBot)) return;
     accept({
       key: message.messageId,
+      conversation: JSON.stringify([message.chatId, message.threadId ?? null]),
       user: message.senderId,
       private: privateChat,
       text: message.content,

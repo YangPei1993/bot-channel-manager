@@ -2,55 +2,83 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sessionStore } from "./channels/conversations.mjs";
 
 const [kind, cli, target, targetType] = process.argv.slice(2);
+const store = sessionStore([kind, cli, target, targetType, process.cwd()]);
 
 function run(file, args, input) {
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { stdio: ["pipe", "pipe", "pipe"], shell: false });
     let text = "";
+    let errors = "";
     const stop = () => child.kill("SIGTERM");
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
     child.stdout.setEncoding("utf8").on("data", chunk => { text += chunk; });
-    child.stderr.resume();
+    child.stderr.setEncoding("utf8").on("data", chunk => { errors = (errors + chunk).slice(-16_000); });
     child.stdin.on("error", () => {});
     child.on("error", reject);
     child.on("close", code => {
       process.removeListener("SIGTERM", stop);
       process.removeListener("SIGINT", stop);
-      resolve({ code, text });
+      resolve({ code, text, errors });
     });
     child.stdin.end(input);
   });
 }
 
-async function replyFromOpenMausBot(text) {
+async function openMausTurn(text, thread) {
   const args = [cli, "run", "--json"];
-  if (targetType === "name") args.push(target);
+  if (thread) args.push("--thread", thread);
+  else if (targetType === "name") args.push(target);
   else args.push(targetType === "room" ? "--channel" : "--bot", target);
   args.push("--on-input", "exit", "--timeout", "12m", "-");
-  const result = await run(process.execPath, args, text);
-  const response = JSON.parse(result.text);
-  if (result.code === 5 || /needs you signed in|token expired/i.test(response.error ?? "")) {
+  const { code, text: output } = await run(process.execPath, args, text);
+  return { code, response: JSON.parse(output) };
+}
+
+async function replyFromOpenMausBot(text) {
+  const thread = await store.get();
+  let { code, response } = await openMausTurn(text, thread);
+  // CLI 在查找阶段明确没有找到旧会话时，原消息尚未投递。
+  if (thread && code === 2 && response.error === "no conversation with id " + thread) {
+    ({ code, response } = await openMausTurn(text));
+  }
+  await store.set(response.threadId);
+  if (code === 5 || /needs you signed in|token expired/i.test(response.error ?? "")) {
     throw new Error("OpenMausBot 会话需要授权，请在管理工具中重新连接。");
   }
-  if (result.code === 3) return "OpenMausBot 正在等待电脑端确认，请打开应用查看。";
-  if (result.code !== 0) throw new Error("OpenMausBot 未能完成回复，请在应用中检查目标和模型状态。");
-  // 从 CLI 的结果中读取最终文本，避免把任务元数据转发到企微。
+  if (code === 3) return "OpenMausBot 正在等待电脑端确认，请打开应用查看。";
+  if (code !== 0) throw new Error("OpenMausBot 未能完成回复，请在应用中检查目标和模型状态。");
   if (typeof response.reply?.text === "string" && response.reply.text.trim()) return response.reply.text.trim();
   throw new Error("OpenMausBot 完成了任务，但没有返回可发送的文本。");
+}
+
+function startedThread(events) {
+  for (const line of events.split("\n")) {
+    try {
+      const event = JSON.parse(line);
+      if (event?.type === "thread.started") return event.thread_id;
+    } catch {
+      // CLI 输出可能包含启动提示，只有结构化的 thread.started 用来绑定会话。
+    }
+  }
 }
 
 async function replyFromCodex(text) {
   const directory = await mkdtemp(join(tmpdir(), "wecom-codex-"));
   try {
     const lastMessage = join(directory, "reply.txt");
-    const args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check",
+    const args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json",
       "--output-last-message", lastMessage];
     if (target) args.push("--model", target);
-    args.push("-");
-    const result = await run(cli, args, text);
+    const session = await store.get();
+    let result = await run(cli, [...args, ...(session ? ["resume", session] : []), "-"], text);
+    if (session && result.code !== 0 && result.errors.includes("no rollout found for thread id " + session)) {
+      result = await run(cli, [...args, "-"], text);
+    }
+    await store.set(startedThread(result.text));
     if (result.code !== 0) throw new Error("Codex 未能完成回复，请检查登录、模型和工作目录。");
     const final = (await readFile(lastMessage, "utf8")).trim();
     if (!final) throw new Error("Codex 没有返回可发送的文本。");

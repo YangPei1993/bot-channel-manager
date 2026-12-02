@@ -6,6 +6,7 @@ struct ChannelEditor: View {
     let onDelete: () -> Void
     @State private var confirmingDelete = false
     @State private var showingBinding = false
+    @State private var expiryInput: String?
 
     private var running: Bool { store.isRunning(channel.id) }
     private var status: String { store.statuses[channel.id] ?? "未启动" }
@@ -28,14 +29,18 @@ struct ChannelEditor: View {
                 }
                 Spacer()
                 Button("删除", role: .destructive) { confirmingDelete = true }
-                Button("保存") { store.save() }
+                Button("保存") {
+                    if commitExpiry() { store.save() }
+                }
                     .keyboardShortcut("s", modifiers: .command)
                 if running {
                     Button("停止") { store.stop(channel.id) }
                         .buttonStyle(.borderedProminent)
                         .disabled(status == "正在停止")
                 } else {
-                    Button("启动") { store.start(channel.id) }
+                    Button("启动") {
+                        if commitExpiry() { store.start(channel.id) }
+                    }
                         .buttonStyle(.borderedProminent)
                 }
             }
@@ -76,7 +81,18 @@ struct ChannelEditor: View {
                     Text(accessHint)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("校验配置") { Task { await store.check(channel.id) } }
+                    Button("校验配置") {
+                        if commitExpiry() { Task { await store.check(channel.id) } }
+                    }
+                }
+                Section("会话") {
+                    TextField("闲置过期时间（小时）", text: Binding(
+                        get: { expiryInput ?? channel.expiryHours.formatted(.number.grouping(.never)) },
+                        set: { expiryInput = $0 }
+                    ))
+                    Text("设为 0 时不会因闲置过期。在聊天中发送 /new 可立即开始新会话。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Section("运行日志") {
                     if let log = store.logs[channel.id], !log.isEmpty {
@@ -104,6 +120,19 @@ struct ChannelEditor: View {
         .confirmationDialog("删除这个本地渠道配置？", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("删除渠道", role: .destructive, action: onDelete)
         }
+    }
+
+    private func commitExpiry() -> Bool {
+        guard let expiryInput else { return true }
+        let normalized = expiryInput.trimmed.replacingOccurrences(
+            of: Locale.current.decimalSeparator ?? ".", with: "."
+        )
+        guard let hours = Double(normalized), hours.isFinite, hours >= 0 else {
+            store.notice = "会话过期时间须为非负小时数。"
+            return false
+        }
+        channel.expiryHours = hours
+        return true
     }
 
     @ViewBuilder

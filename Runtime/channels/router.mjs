@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { resetReply, sequenceConversation } from "./conversations.mjs";
 import { pausedReply } from "./policy.mjs";
 
 export function splitText(text, limit = 3500) {
@@ -15,7 +16,14 @@ export function splitText(text, limit = 3500) {
   return replies;
 }
 
-export function runCommand(config, prompt, stopSignal) {
+export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now()) {
+  return sequenceConversation(config.generic.context, conversation, prompt, (env, reset) => {
+    if (reset) return resetReply;
+    return spawnCommand(config, prompt, stopSignal, env);
+  }, () => receivedAt);
+}
+
+function spawnCommand(config, prompt, stopSignal, env) {
   const { command, promptVia, timeoutMs } = config.generic;
   const args = promptVia === "stdin"
     ? command.slice(1) : command.slice(1).map(argument => argument.replaceAll("{prompt}", () => prompt));
@@ -23,6 +31,7 @@ export function runCommand(config, prompt, stopSignal) {
   return new Promise((resolve, reject) => {
     const child = spawn(command[0], args, {
       cwd: config.workDir,
+      env,
       shell: false,
       signal,
       stdio: ["pipe", "pipe", "ignore"]
@@ -72,7 +81,7 @@ export function createRouter(config, signal, log, execute = runCommand) {
         const message = pending.shift();
         let answer;
         try {
-          answer = await execute(config, message.text, signal);
+          answer = await execute(config, message.text, signal, message.conversation, message.receivedAt);
         } catch {
           if (signal.aborted) break;
           log("AI 后端执行失败，请检查机器人配置、授权和运行状态。");
@@ -102,7 +111,7 @@ export function createRouter(config, signal, log, execute = runCommand) {
       void reply(message, "当前请求较多，请稍后再试。");
       return;
     }
-    pending.push(message);
+    pending.push({ ...message, receivedAt: Date.now() });
     void drain();
   };
 }

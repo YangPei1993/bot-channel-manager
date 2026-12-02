@@ -124,11 +124,12 @@ struct ChannelConfiguration: Codable, Identifiable {
     var appToken: String?
     var allowedUsers = ""
     var disabledReply: String?
+    var sessionExpiryHours: Double?
     private var platformValue: ChannelPlatform?
     private var accessValue: ChannelAccess?
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, profileID, botID, secret, appToken, allowedUsers, disabledReply
+        case id, name, profileID, botID, secret, appToken, allowedUsers, disabledReply, sessionExpiryHours
         case platformValue = "platform"
         case accessValue = "access"
     }
@@ -149,6 +150,11 @@ struct ChannelConfiguration: Codable, Identifiable {
     var disabledReplyDraft: String {
         get { disabledReply ?? "" }
         set { disabledReply = newValue.isEmpty ? nil : newValue }
+    }
+
+    var expiryHours: Double {
+        get { sessionExpiryHours ?? 24 }
+        set { sessionExpiryHours = newValue }
     }
 
     var hasCredential: Bool {
