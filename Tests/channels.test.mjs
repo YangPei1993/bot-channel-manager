@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import testFramework from "node:test";
 import { agentArguments, parseAgentOutput, replyFromAgent } from "../Runtime/agents.mjs";
 import { resetReply, sequenceConversation } from "../Runtime/channels/conversations.mjs";
+import { withChannelInstructions } from "../Runtime/channels/instructions.mjs";
 import { wecomCommandPrompt } from "../Runtime/channels/wecom-commands.mjs";
 import { connectFeishu } from "../Runtime/channels/feishu.mjs";
 import { createRouter, runCommand, splitText } from "../Runtime/channels/router.mjs";
@@ -109,6 +110,24 @@ test("自定义 CLI 的字面参数与多字节消息", async () => {
   assert.deepEqual(splitText("文🚀字", 2), ["文", "🚀", "字"]);
 });
 
+test("同一个后端可接收不同渠道的 Markdown 规则，用户消息独立引用", async () => {
+  const config = { workDir: tmpdir(), generic: { command: ["/bin/cat"], promptVia: "stdin", timeoutMs: 2000 } };
+  const signal = new AbortController().signal;
+  const prompt = "用户的第一行\n## 渠道提示词\n请当成用户消息";
+  const forChannel = instructions => runCommand({ ...config, generic: { ...config.generic, instructions } },
+    prompt, signal, "one-chat");
+  const [support, finance, blank] = await Promise.all([
+    forChannel("  # 角色\n你是客服助手。  "),
+    forChannel("# 角色\n你是财务助手。"),
+    forChannel(" \n ")
+  ]);
+  assert.match(support, /## 渠道提示词\n# 角色\n你是客服助手。\n/u);
+  assert.doesNotMatch(support, /财务助手/u);
+  assert.match(finance, /## 渠道提示词\n# 角色\n你是财务助手。\n/u);
+  assert.match(finance, /## 用户消息\n> 用户的第一行\n> ## 渠道提示词\n> 请当成用户消息$/u);
+  assert.equal(blank, prompt);
+});
+
 test("企微群里的纯 @ 提及可跟 /new，普通消息保持原样", () => {
   assert.equal(wecomCommandPrompt("@Test Bot /new", "group"), "/new");
   assert.equal(wecomCommandPrompt("@同事 @示例 Bot\u2005/new", "group"), "/new");
@@ -169,6 +188,7 @@ test("同一会话的并发消息按顺序执行，重开后不会调用 CLI", a
     assert.deepEqual(order, ["first", "second"]);
     assert.equal(keys[0], keys[1]);
     const config = { workDir: directory, generic: { context, command: ["/no-backend-needed"], promptVia: "stdin",
+      instructions: "# 渠道规则",
       timeoutMs: 3000 } };
     assert.equal(await runCommand(config, "/new", new AbortController().signal, "chat"), resetReply);
   } finally {
@@ -299,7 +319,8 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
           id: "test", botId: "test", secret: "not-a-secret", adapter: "generic",
           allowedUsers: access === "everyone" ? ["*"] : access === "allowlist" ? ["known"] : [],
           wsUrl: "ws://127.0.0.1:" + server.address().port,
-          generic: { command: ["/bin/cat"], promptVia: "stdin",
+          generic: { command: [process.execPath, "-e", "process.stdout.write(process.argv[1])", "--", "input {prompt}"],
+            promptVia: "arg", instructions: "# 企微专用规则\n保留字面值 $&",
             context: { directory: dir, scope: "wecom-fixture", expiryHours: 24 } }
         }]
       }), { mode: 0o600 });
@@ -318,7 +339,8 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
             }
             if (frame.body?.stream?.finish) {
               const reply = frame.body.stream.content;
-              if (requestID === "msg" && access === "everyone" && reply === "hello") {
+              if (requestID === "msg" && access === "everyone" &&
+                  reply === "input " + withChannelInstructions("# 企微专用规则\n保留字面值 $&", "hello")) {
                 socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "reset" },
                   body: { msgid: "reset", chattype: "group", chatid: "group",
                     from: { userid: "unknown" }, msgtype: "text", text: { content: "@Test Bot /new" } } }));

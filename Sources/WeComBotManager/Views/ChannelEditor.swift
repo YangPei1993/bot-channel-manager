@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ChannelEditor: View {
     @Binding var channel: ChannelConfiguration
@@ -11,6 +12,7 @@ struct ChannelEditor: View {
     @State private var copiedLogs = false
     @State private var expandedLogs = false
     @State private var expiryInput: String?
+    @State private var importingPrompt = false
 
     private var running: Bool { store.isRunning(channel.id) }
     private var status: String { store.statuses[channel.id] ?? "未启动" }
@@ -27,6 +29,7 @@ struct ChannelEditor: View {
                     basicsCard
                     credentialsCard
                     accessPolicyCard
+                    promptCard
                     sessionCard
                     runtimeLogCard
                 }
@@ -46,6 +49,10 @@ struct ChannelEditor: View {
                 store.notice = "企微机器人已绑定，请选择访问权限后启动。"
                 showingBinding = false
             }
+        }
+        .fileImporter(isPresented: $importingPrompt,
+                      allowedContentTypes: [UTType(filenameExtension: "md") ?? .plainText, .plainText]) { result in
+            importPrompt(result)
         }
         .confirmationDialog("删除这个本地渠道配置？", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("删除渠道", role: .destructive, action: onDelete)
@@ -599,6 +606,46 @@ struct ChannelEditor: View {
         }
     }
 
+    private var promptCard: some View {
+        SurfaceCard(
+            title: "渠道提示词",
+            subtitle: "为此渠道定义机器人的身份、行为规则和回复格式。",
+            icon: "doc.text",
+            iconColor: channel.platform.brandColor,
+            headerTrailing: {
+                Button("导入 Markdown…", systemImage: "square.and.arrow.down") { importingPrompt = true }
+                    .buttonStyle(SecondaryButtonStyle(tint: channel.platform.brandColor))
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack(alignment: .topLeading) {
+                    if channel.promptMarkdownText.isEmpty {
+                        Text("# 角色\n# 行为规则\n# 回复格式")
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 10)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: $channel.promptMarkdownText)
+                        .scrollContentBackground(.hidden)
+                        .padding(7)
+                        .frame(minHeight: 130)
+                        .accessibilityLabel("渠道提示词 Markdown")
+                }
+                .font(.system(.callout, design: .monospaced))
+                .background(AppTheme.inputBackground, in: RoundedRectangle(cornerRadius: AppTheme.controlRadius))
+                .overlay {
+                    RoundedRectangle(cornerRadius: AppTheme.controlRadius)
+                        .strokeBorder(AppTheme.inputBorder)
+                        .allowsHitTesting(false)
+                }
+                Text("保存并重新启动渠道后生效。工具权限由后端运行模式控制。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var sessionCard: some View {
         SurfaceCard(title: "会话", icon: "clock.arrow.circlepath", iconColor: channel.platform.brandColor) {
             FieldBlock(label: "闲置过期时间（小时）",
@@ -744,6 +791,18 @@ struct ChannelEditor: View {
     }
 
     // MARK: - 辅助逻辑
+
+    private func importPrompt(_ result: Result<URL, Error>) {
+        do {
+            let url = try result.get()
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            channel.promptMarkdownText = try String(contentsOf: url, encoding: .utf8)
+            store.notice = "已导入 Markdown 提示词，请保存配置。"
+        } catch {
+            store.notice = "读取提示词失败，请选择 UTF-8 编码的 Markdown 或纯文本文件。"
+        }
+    }
 
     private func checkChannel() {
         if commitExpiry() { Task { await store.check(channel.id) } }

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { resetReply, sequenceConversation } from "./conversations.mjs";
+import { withChannelInstructions } from "./instructions.mjs";
 import { pausedReply } from "./policy.mjs";
 
 export function splitText(text, limit = 3500) {
@@ -19,7 +20,7 @@ export function splitText(text, limit = 3500) {
 export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now()) {
   return sequenceConversation(config.generic.context, conversation, prompt, (env, reset) => {
     if (reset) return resetReply;
-    return spawnCommand(config, prompt, stopSignal, env);
+    return spawnCommand(config, withChannelInstructions(config.generic.instructions, prompt), stopSignal, env);
   }, () => receivedAt);
 }
 

@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
   <h1>机器人渠道管理</h1>
   <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
-  <p>macOS · SwiftUI · 1.5.1 · MIT</p>
+  <p>macOS · SwiftUI · 1.6 · MIT</p>
 </div>
 
 在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
@@ -54,6 +54,12 @@ cd bot-channel-manager
 - 设为 **0** 可关闭自动过期。单独发送 `/new` 会立即重置当前聊天，下一条消息从新会话开始。企微群里可以在同一条消息中发送 `@机器人 /new`。Telegram 群里也可用 `/new@机器人用户名`。
 
 ![1.5 渠道配置演示，展示访问权限、停用提示和会话过期设置](docs/images/channel-settings.png)
+
+## 渠道提示词
+
+在渠道详情的「渠道提示词」填写 Markdown，或导入现有的 `.md` 文件。可用它给渠道绑定的 AI 定义角色、行为规则和回复格式。同一个 AI 后端绑定到多个渠道时，每个渠道使用自己的提示词。
+
+保存后重新启动该渠道即可生效，后续消息会带上此渠道的提示词。留空时按原来的方式转发。文件和命令等工具权限由所选后端的运行模式控制。
 
 ## AI 后端
 

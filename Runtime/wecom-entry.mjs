@@ -8,6 +8,7 @@ const [entry, access, ...args] = process.argv.slice(2);
 function patchBridge(url, edits) {
   const conversationModule = new URL("./channels/conversations.mjs", import.meta.url).href;
   const commandsModule = new URL("./channels/wecom-commands.mjs", import.meta.url).href;
+  const instructionsModule = new URL("./channels/instructions.mjs", import.meta.url).href;
   registerHooks({
     load(moduleURL, context, nextLoad) {
       const loaded = nextLoad(moduleURL, context);
@@ -24,7 +25,8 @@ function patchBridge(url, edits) {
         source: source.replace(/^(?:#![^\n]*\n)?/, header => header
           + "import { sequenceConversation as bridgeSequence, resetReply as bridgeResetReply } from "
           + JSON.stringify(conversationModule) + ";\n"
-          + "import { wecomCommandPrompt } from " + JSON.stringify(commandsModule) + ";\n")
+          + "import { wecomCommandPrompt } from " + JSON.stringify(commandsModule) + ";\n"
+          + "import { withChannelInstructions } from " + JSON.stringify(instructionsModule) + ";\n")
       };
     }
   });
@@ -33,6 +35,11 @@ function patchBridge(url, edits) {
 const conversationEdits = [
   [/prompt,\s*sessionId: msg\.replyContext\.chatid,/g,
     "prompt, rawPrompt: wecomCommandPrompt(msg.prompt, msg.replyContext.chattype), sessionId: msg.replyContext.chatid,"],
+  [/async handleMessage\(msg, _onDelta\) \{/g,
+    "async handleMessage(msg, _onDelta) { "
+      + "msg = { ...msg, rawPrompt: msg.rawPrompt ?? msg.prompt, "
+      + "prompt: withChannelInstructions(this.opts.instructions, msg.prompt) };"],
+  [/a\.replaceAll\("\{prompt\}", msg\.prompt\)/g, 'a.replaceAll("{prompt}", () => msg.prompt)'],
   [/this\.run\(args, msg\.workDir \?\? this\.opts\.workDir, msg\.prompt\)/g,
     "bridgeSequence(this.opts.context, msg.sessionId, msg.rawPrompt ?? msg.prompt, (environment, reset) => "
       + 'reset ? { code: 0, stdout: bridgeResetReply, stderr: "" } '

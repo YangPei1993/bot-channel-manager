@@ -112,6 +112,7 @@ struct BridgeRuntime {
             .map { String(format: "%02x", $0) }.joined()
         let generic: [String: Any] = [
             "command": command, "promptVia": input.rawValue, "timeoutMs": 810_000,
+            "instructions": channel.promptMarkdownText.trimmed,
             "context": ["scope": contextScope, "directory": directory.appending(path: "sessions").path,
                         "expiryHours": channel.expiryHours]
         ]
