@@ -13,6 +13,7 @@ final class WorkspaceStore {
     var detectedCLIs: [BackendKind: DetectedCLI] = [:]
     var scanningCLIs = false
     var installingCLIs: Set<BackendKind> = []
+    private(set) var checkingChannels: Set<UUID> = []
     var statuses: [UUID: String] = [:]
     var logs: [UUID: String] = [:]
 
@@ -20,6 +21,7 @@ final class WorkspaceStore {
     @ObservationIgnored private var runningConnections: [UUID: String] = [:]
     @ObservationIgnored private var logLineRemainders: [UUID: String] = [:]
     @ObservationIgnored private var canSave = true
+    @ObservationIgnored private(set) var isExiting = false
     @ObservationIgnored private let workspaceFile = BridgeRuntime.directory.appending(path: "workspace.json")
     @ObservationIgnored private let runningDirectory = BridgeRuntime.directory.appending(path: "channels")
 
@@ -171,7 +173,7 @@ final class WorkspaceStore {
     }
 
     func start(_ channelID: UUID) {
-        guard running[channelID] == nil else { return }
+        guard !isExiting, running[channelID] == nil else { return }
         do {
             let (channel, profile) = try resolve(channelID)
             if runningConnections.values.contains(channel.connectionKey) {
@@ -224,6 +226,8 @@ final class WorkspaceStore {
     }
 
     func check(_ channelID: UUID) async {
+        guard checkingChannels.insert(channelID).inserted else { return }
+        defer { checkingChannels.remove(channelID) }
         do {
             let (channel, profile) = try resolve(channelID)
             let config = try writeBridgeConfig(channel, profile: profile, suffix: "-check-\(UUID().uuidString)")
@@ -242,6 +246,28 @@ final class WorkspaceStore {
         }
     }
 
+    func clearLog(_ id: UUID) {
+        logs[id] = ""
+        logLineRemainders[id] = nil
+        notice = "运行日志已清空。"
+    }
+
+    var connectedChannelCount: Int {
+        workspace.channels.filter { statuses[$0.id] == "已连接" }.count
+    }
+
+    var runningChannelCount: Int {
+        workspace.channels.filter { isRunning($0.id) }.count
+    }
+
+    func profile(for channel: ChannelConfiguration) -> BotProfile? {
+        workspace.profiles.first { $0.id == channel.profileID }
+    }
+
+    func channels(using profileID: UUID) -> [ChannelConfiguration] {
+        workspace.channels.filter { $0.profileID == profileID }
+    }
+
     func isRunning(_ id: UUID) -> Bool {
         if let status = statuses[id] {
             return ["连接中", "已连接", "正在重连", "正在停止"].contains(status)
@@ -250,13 +276,32 @@ final class WorkspaceStore {
     }
 
     func stop(_ id: UUID) {
-        guard let process = running[id], process.isRunning else { return }
+        guard statuses[id] != "正在停止", let process = running[id], process.isRunning else { return }
         statuses[id] = "正在停止"
         process.terminate()
     }
 
     func stopAll() {
         for id in Array(running.keys) { stop(id) }
+    }
+
+    func beginExit() -> Bool {
+        guard !running.isEmpty else { return false }
+        isExiting = true
+        stopAll()
+        return true
+    }
+
+    func waitForExit() async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(8)
+        while !running.isEmpty && clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if running.isEmpty { return true }
+        isExiting = false
+        notice = "渠道仍在停止，请稍后再退出。"
+        return false
     }
 
     private func resolve(_ id: UUID) throws -> (ChannelConfiguration, BotProfile) {

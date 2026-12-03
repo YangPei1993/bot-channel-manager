@@ -8,10 +8,12 @@ struct WeComBotManagerApp: App {
     var body: some Scene {
         WindowGroup("机器人渠道管理", id: "main") {
             ContentView(store: delegate.store)
-                .frame(minWidth: 780, minHeight: 550)
+                .frame(minWidth: 880, minHeight: 600)
+                .tint(AppTheme.brandPrimary)
         }
-        .defaultSize(width: 960, height: 660)
+        .defaultSize(width: 1080, height: 720)
         .windowResizability(.contentMinSize)
+        .windowStyle(.hiddenTitleBar)
     }
 }
 
@@ -26,5 +28,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         store.stopAll()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if store.isExiting { return .terminateLater }
+        guard store.beginExit() else { return .terminateNow }
+        Task {
+            let stopped = await store.waitForExit()
+            sender.reply(toApplicationShouldTerminate: stopped)
+        }
+        return .terminateLater
     }
 }
