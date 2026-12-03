@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
   <h1>机器人渠道管理</h1>
   <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
-  <p>macOS · SwiftUI · 1.5 · MIT</p>
+  <p>macOS · SwiftUI · 1.5.1 · MIT</p>
 </div>
 
 在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
@@ -80,7 +80,9 @@ flowchart LR
 
 ## 本地数据与开发
 
-应用运行时才会收发消息。渠道配置和凭证保存在 `~/Library/Application Support/WeComBotManager/workspace.json`，文件权限为 `0600`。同目录下的 `sessions/` 保存会话关联。OpenMausBot 的聊天授权由其 CLI 保存在 macOS 钥匙串。README 截图使用单独的演示工作区。
+关闭主窗口后，已启动的渠道会继续运行，点击程序坞图标即可重新打开。退出应用会停止由它管理的桥接进程。
+
+渠道配置和凭证保存在 `~/Library/Application Support/WeComBotManager/workspace.json`，文件权限为 `0600`。同目录下的 `sessions/` 保存会话关联。OpenMausBot 的聊天授权由其 CLI 保存在 macOS 钥匙串。README 截图使用单独的演示工作区。
 
 ```bash
 swift build
