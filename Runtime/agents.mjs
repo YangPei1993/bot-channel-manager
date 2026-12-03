@@ -1,3 +1,5 @@
+import { prepareSessionPrompt } from "./channels/instructions.mjs";
+
 const names = {
   claude: "Claude Code",
   gemini: "Gemini CLI",
@@ -65,18 +67,21 @@ export function parseAgentOutput(kind, output) {
   throw new Error("不支持的 AI 后端。");
 }
 
-export async function replyFromAgent(kind, cli, model, prompt, store, run) {
+export async function replyFromAgent(kind, cli, model, prompt, store, run, instructions) {
   const session = await store.get();
-  const { code, text: output, errors = "" } = await run(cli, agentArguments(kind, model, session, prompt), "");
+  const turn = prepareSessionPrompt(instructions, prompt, session?.instructionsRevision);
+  const { code, text: output, errors = "" } = await run(cli, agentArguments(kind, model, session?.id, turn.prompt), "");
   const { id, text, failed } = parseAgentOutput(kind, output);
-  await store.set(id);
-  if (/Workspace Trust Required|Approval mode overridden.*not trusted/i.test(errors)) {
+  const needsTrust = /Workspace Trust Required|Approval mode overridden.*not trusted/i.test(errors);
+  const succeeded = code === 0 && !failed && !needsTrust && typeof text === "string" && text.trim().length > 0;
+  await store.set(id, succeeded ? turn.revision : undefined);
+  if (needsTrust) {
     throw new Error(names[kind] + " 需要先在终端确认所选工作目录。");
   }
   if (kind === "gemini" && /UNSUPPORTED_CLIENT|IneligibleTierError/i.test(errors)) {
     throw new Error("Gemini CLI 当前登录方式与这个客户端不兼容。请在终端升级 CLI 或重新选择验证方式。");
   }
-  if (code !== 0 || failed || typeof text !== "string" || !text.trim()) {
+  if (!succeeded) {
     throw new Error(names[kind] + " 未返回有效回复。请在终端检查登录、模型和工作目录。");
   }
   return text.trim();

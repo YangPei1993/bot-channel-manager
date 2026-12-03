@@ -6,11 +6,13 @@ function digest(parts) {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function cleanEnvironment() {
+function cleanEnvironment(instructions) {
   const env = { ...process.env };
   delete env.BOT_CHANNEL_SESSION_KEY;
   delete env.BOT_CHANNEL_CONVERSATION_KEY;
   delete env.BOT_CHANNEL_SESSION_DIRECTORY;
+  delete env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
+  if (instructions) env.BOT_CHANNEL_SESSION_INSTRUCTIONS = instructions;
   return env;
 }
 
@@ -47,7 +49,7 @@ async function enter(context, key, prompt, invoke, at) {
   const expired = context.expiryHours > 0 && at - previous?.lastActiveAt >= context.expiryHours * 3_600_000;
   const generation = reset || expired || !validID(previous?.generation) ? randomUUID() : previous.generation;
   await writePrivate(directory, file, { generation, lastActiveAt: Math.max(at, previous?.lastActiveAt ?? 0) });
-  const environment = cleanEnvironment();
+  const environment = cleanEnvironment(context.instructions);
   environment.BOT_CHANNEL_CONVERSATION_KEY = key;
   environment.BOT_CHANNEL_SESSION_KEY = digest([key, generation]);
   environment.BOT_CHANNEL_SESSION_DIRECTORY = context.directory;
@@ -55,7 +57,7 @@ async function enter(context, key, prompt, invoke, at) {
 }
 
 export function sequenceConversation(context, conversation, prompt, invoke, now = Date.now) {
-  if (!context?.scope || !context.directory || !conversation) return invoke(cleanEnvironment(), false);
+  if (!context?.scope || !context.directory || !conversation) return invoke(cleanEnvironment(context?.instructions), false);
   const key = digest([context.scope, conversation]);
   const at = now();
   const execute = () => enter(context, key, prompt, invoke, at);
@@ -87,11 +89,16 @@ export function sessionStore(backend) {
   return {
     async get() {
       const saved = await readPrivate(file);
-      return saved?.generation === generation && validBackendID(saved.id) ? saved.id : undefined;
+      return saved?.generation === generation && validBackendID(saved.id)
+        ? { id: saved.id, instructionsRevision: saved.instructionsRevision } : undefined;
     },
-    async set(id) {
+    async set(id, revision) {
       if (!validBackendID(id)) return;
-      await writePrivate(fileDirectory, file, { generation, id });
+      const previous = await readPrivate(file);
+      const sameSession = previous?.generation === generation && previous.id === id;
+      const instructionsRevision = revision ?? (sameSession ? previous.instructionsRevision : undefined);
+      if (sameSession && previous.instructionsRevision === instructionsRevision) return;
+      await writePrivate(fileDirectory, file, { generation, id, instructionsRevision });
     }
   };
 }

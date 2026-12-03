@@ -639,7 +639,7 @@ struct ChannelEditor: View {
                         .strokeBorder(AppTheme.inputBorder)
                         .allowsHitTesting(false)
                 }
-                Text("保存并重新启动渠道后生效。工具权限由后端运行模式控制。")
+                Text("保存并重新启动渠道后生效。内置后端在新会话和提示词变更时携带提示词。工具权限由后端运行模式控制。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -3,10 +3,13 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sessionStore } from "./channels/conversations.mjs";
+import { prepareSessionPrompt } from "./channels/instructions.mjs";
 import { replyFromAgent } from "./agents.mjs";
 
 const [kind, cli, target, targetType] = process.argv.slice(2);
 const store = sessionStore([kind, cli, target, targetType, process.cwd()]);
+const channelInstructions = process.env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
+delete process.env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
 
 function run(file, args, input) {
   return new Promise((resolve, reject) => {
@@ -40,13 +43,16 @@ async function openMausTurn(text, thread) {
 }
 
 async function replyFromOpenMausBot(text) {
-  const thread = await store.get();
-  let { code, response } = await openMausTurn(text, thread);
+  const session = await store.get();
+  const thread = session?.id;
+  let turn = prepareSessionPrompt(channelInstructions, text, session?.instructionsRevision);
+  let { code, response } = await openMausTurn(turn.prompt, thread);
   // CLI 在查找阶段明确没有找到旧会话时，原消息尚未投递。
   if (thread && code === 2 && response.error === "no conversation with id " + thread) {
-    ({ code, response } = await openMausTurn(text));
+    turn = prepareSessionPrompt(channelInstructions, text);
+    ({ code, response } = await openMausTurn(turn.prompt));
   }
-  await store.set(response.threadId);
+  await store.set(response.threadId, code === 0 || code === 3 ? turn.revision : undefined);
   if (code === 5 || /needs you signed in|token expired/i.test(response.error ?? "")) {
     throw new Error("OpenMausBot 会话需要授权，请在管理工具中重新连接。");
   }
@@ -75,11 +81,13 @@ async function replyFromCodex(text) {
       "--output-last-message", lastMessage];
     if (target) args.push("--model", target);
     const session = await store.get();
-    let result = await run(cli, [...args, ...(session ? ["resume", session] : []), "-"], text);
-    if (session && result.code !== 0 && result.errors.includes("no rollout found for thread id " + session)) {
-      result = await run(cli, [...args, "-"], text);
+    let turn = prepareSessionPrompt(channelInstructions, text, session?.instructionsRevision);
+    let result = await run(cli, [...args, ...(session ? ["resume", session.id] : []), "-"], turn.prompt);
+    if (session && result.code !== 0 && result.errors.includes("no rollout found for thread id " + session.id)) {
+      turn = prepareSessionPrompt(channelInstructions, text);
+      result = await run(cli, [...args, "-"], turn.prompt);
     }
-    await store.set(startedThread(result.text));
+    await store.set(startedThread(result.text), result.code === 0 ? turn.revision : undefined);
     if (result.code !== 0) throw new Error("Codex 未能完成回复，请检查登录、模型和工作目录。");
     const final = (await readFile(lastMessage, "utf8")).trim();
     if (!final) throw new Error("Codex 没有返回可发送的文本。");
@@ -97,7 +105,7 @@ try {
   let reply;
   if (kind === "openmausbot") reply = await replyFromOpenMausBot(input);
   else if (kind === "codex") reply = await replyFromCodex(input);
-  else reply = await replyFromAgent(kind, cli, target, input, store, run);
+  else reply = await replyFromAgent(kind, cli, target, input, store, run, channelInstructions);
   process.stdout.write(reply + "\n");
 } catch (error) {
   const message = error instanceof SyntaxError ? "AI 返回的内容无法解析。" : error.message;

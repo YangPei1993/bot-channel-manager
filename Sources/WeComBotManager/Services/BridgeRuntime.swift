@@ -110,11 +110,13 @@ struct BridgeRuntime {
         let contextIdentity = [channel.id.uuidString, channel.connectionKey, profile.id.uuidString].joined(separator: "\n")
         let contextScope = SHA256.hash(data: Data(contextIdentity.utf8))
             .map { String(format: "%02x", $0) }.joined()
+        let instructions = channel.promptMarkdownText.trimmed
         let generic: [String: Any] = [
             "command": command, "promptVia": input.rawValue, "timeoutMs": 810_000,
-            "instructions": channel.promptMarkdownText.trimmed,
+            "instructions": profile.kind == .custom ? instructions : "",
             "context": ["scope": contextScope, "directory": directory.appending(path: "sessions").path,
-                        "expiryHours": channel.expiryHours]
+                        "expiryHours": channel.expiryHours,
+                        "instructions": profile.kind == .custom ? "" : instructions]
         ]
         if channel.platform != .wecom {
             return [

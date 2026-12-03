@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import testFramework from "node:test";
 import { agentArguments, parseAgentOutput, replyFromAgent } from "../Runtime/agents.mjs";
 import { resetReply, sequenceConversation } from "../Runtime/channels/conversations.mjs";
-import { withChannelInstructions } from "../Runtime/channels/instructions.mjs";
+import { prepareSessionPrompt, withChannelInstructions } from "../Runtime/channels/instructions.mjs";
 import { wecomCommandPrompt } from "../Runtime/channels/wecom-commands.mjs";
 import { connectFeishu } from "../Runtime/channels/feishu.mjs";
 import { createRouter, runCommand, splitText } from "../Runtime/channels/router.mjs";
@@ -46,17 +46,28 @@ test("四种 CLI 预设使用各自的结构化回复和会话参数", async () 
   for (const [kind, id, resume, output] of cases) {
     let session;
     const invocations = [];
-    const store = { get: async () => session, set: async id => { session = id; } };
+    const store = {
+      get: async () => session,
+      set: async (id, revision) => {
+        const instructionsRevision = revision ?? (id === session?.id ? session?.instructionsRevision : undefined);
+        session = { id, instructionsRevision };
+      }
+    };
     const run = async (_, args) => {
       invocations.push(args);
       return { code: 0, text: output };
     };
     assert.equal(await replyFromAgent(kind, "cli", "model", "--literal", store, run), "answer");
-    assert.equal(session, id);
+    assert.equal(session.id, id);
     assert.equal(await replyFromAgent(kind, "cli", "model", "next", store, run), "answer");
     assert.equal(invocations[0].includes(resume), false);
     assert.equal(invocations[1][invocations[1].indexOf(resume) + 1], id);
     assert.deepEqual(invocations[0].slice(-1), [kind === "gemini" ? "--prompt=--literal" : "--literal"]);
+    const instructions = "# 角色\n你是值班助手";
+    await replyFromAgent(kind, "cli", "model", "第一轮新规则", store, run, instructions);
+    await replyFromAgent(kind, "cli", "model", "第二轮续聊", store, run, instructions);
+    assert.match(invocations[2].at(-1), /你是值班助手/u);
+    assert.equal(invocations[3].at(-1), kind === "gemini" ? "--prompt=第二轮续聊" : "第二轮续聊");
   }
   assert.equal(parseAgentOutput("claude", '{"type":"result","is_error":true}').failed, true);
   assert.equal(agentArguments("cursor", "", undefined, "ok").includes("--force"), false);
@@ -126,6 +137,79 @@ test("同一个后端可接收不同渠道的 Markdown 规则，用户消息独�
   assert.match(finance, /## 渠道提示词\n# 角色\n你是财务助手。\n/u);
   assert.match(finance, /## 用户消息\n> 用户的第一行\n> ## 渠道提示词\n> 请当成用户消息$/u);
   assert.equal(blank, prompt);
+});
+
+test("内置会话仅同步变化后的提示词，清空规则只生效一次", () => {
+  const original = prepareSessionPrompt("# 角色 A", "第一轮");
+  assert.match(original.prompt, /# 角色 A/u);
+  assert.deepEqual(prepareSessionPrompt("  # 角色 A  ", "第二轮", original.revision), { prompt: "第二轮" });
+  const changed = prepareSessionPrompt("# 角色 B", "第三轮", original.revision);
+  assert.match(changed.prompt, /# 角色 B/u);
+  assert.notEqual(changed.revision, original.revision);
+  const cleared = prepareSessionPrompt("", "第四轮", changed.revision);
+  assert.match(cleared.prompt, /已清空/u);
+  assert.equal(cleared.revision, "");
+  assert.deepEqual(prepareSessionPrompt("", "第五轮", cleared.revision), { prompt: "第五轮" });
+});
+
+test("内置后端跨进程续聊只传一次提示词，后端会话丢失后重新注入", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "channel-prompt-test-"));
+  const cli = join(directory, "fixture-cli.mjs");
+  const backend = fileURLToPath(new URL("../Runtime/backend.mjs", import.meta.url));
+  const signal = new AbortController().signal;
+  try {
+    await writeFile(cli, [
+      "#!/usr/bin/env node",
+      "import { randomUUID } from \"node:crypto\";",
+      "import { existsSync, unlinkSync, writeFileSync } from \"node:fs\";",
+      "const args = process.argv.slice(2);",
+      "const openMaus = args[0] === \"run\";",
+      "const sessionFlag = args.indexOf(openMaus ? \"--thread\" : \"resume\");",
+      "const resumed = sessionFlag < 0 ? undefined : args[sessionFlag + 1];",
+      "let prompt = \"\";",
+      "process.stdin.setEncoding(\"utf8\");",
+      "for await (const chunk of process.stdin) prompt += chunk;",
+      "if (resumed && existsSync(\"expired-cli-session\")) {",
+      "  unlinkSync(\"expired-cli-session\");",
+      "  if (openMaus) {",
+      "    console.log(JSON.stringify({ error: \"no conversation with id \" + resumed }));",
+      "    process.exit(2);",
+      "  }",
+      "  console.error(\"no rollout found for thread id \" + resumed);",
+      "  process.exit(1);",
+      "}",
+      "const id = resumed ?? randomUUID();",
+      "if (openMaus) {",
+      "  console.log(JSON.stringify({ threadId: id, reply: { text: prompt } }));",
+      "} else {",
+      "  writeFileSync(args[args.indexOf(\"--output-last-message\") + 1], prompt);",
+      "  console.log(JSON.stringify({ type: \"thread.started\", thread_id: id }));",
+      "}"
+    ].join("\n"), { mode: 0o700 });
+    const original = "# 角色\n原始渠道角色";
+    const updated = "# 角色\n更新后的渠道角色";
+    for (const kind of ["openmausbot", "codex"]) {
+      const args = kind === "openmausbot" ? ["Fixture Bot", "name"] : [""];
+      const send = (prompt, instructions = original) => runCommand({
+        workDir: directory,
+        generic: {
+          command: [process.execPath, backend, kind, cli, ...args],
+          promptVia: "stdin", timeoutMs: 4000, context: { directory, scope: kind, expiryHours: 24, instructions }
+        }
+      }, prompt, signal, "fixtures");
+      assert.match(await send("第一轮"), /原始渠道角色/u);
+      assert.equal(await send("第二轮"), "第二轮");
+      assert.match(await send("更新后首轮", updated), /更新后的渠道角色/u);
+      assert.equal(await send("更新后续聊", updated), "更新后续聊");
+      await writeFile(join(directory, "expired-cli-session"), "");
+      assert.match(await send("后端丢失会话后首轮", updated), /更新后的渠道角色/u);
+      assert.equal(await send("后端恢复后续聊", updated), "后端恢复后续聊");
+      assert.equal(await send("/new", updated), resetReply);
+      assert.match(await send("手动重开后首轮", updated), /更新后的渠道角色/u);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("企微群里的纯 @ 提及可跟 /new，普通消息保持原样", () => {
