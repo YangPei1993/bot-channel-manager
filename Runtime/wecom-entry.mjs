@@ -6,9 +6,14 @@ import { pausedReply } from "./channels/policy.mjs";
 const [entry, access, ...args] = process.argv.slice(2);
 
 function patchBridge(url, edits) {
-  const conversationModule = new URL("./channels/conversations.mjs", import.meta.url).href;
-  const commandsModule = new URL("./channels/wecom-commands.mjs", import.meta.url).href;
-  const instructionsModule = new URL("./channels/instructions.mjs", import.meta.url).href;
+  const imports = [
+    ["sequenceConversation as bridgeSequence, resetReply as bridgeResetReply", "conversations"],
+    ["wecomCommandPrompt", "wecom-commands"],
+    ["withChannelInstructions", "instructions"],
+    ["prepareAttachmentTurn", "attachments"],
+    ["wecomAttachments", "wecom-media"]
+  ].map(([names, module]) => "import { " + names + " } from " +
+    JSON.stringify(new URL("./channels/" + module + ".mjs", import.meta.url).href) + ";\n").join("");
   registerHooks({
     load(moduleURL, context, nextLoad) {
       const loaded = nextLoad(moduleURL, context);
@@ -22,28 +27,33 @@ function patchBridge(url, edits) {
       }
       return {
         ...loaded,
-        source: source.replace(/^(?:#![^\n]*\n)?/, header => header
-          + "import { sequenceConversation as bridgeSequence, resetReply as bridgeResetReply } from "
-          + JSON.stringify(conversationModule) + ";\n"
-          + "import { wecomCommandPrompt } from " + JSON.stringify(commandsModule) + ";\n"
-          + "import { withChannelInstructions } from " + JSON.stringify(instructionsModule) + ";\n")
+        source: source.replace(/^(?:#![^\n]*\n)?/, header => header + imports)
       };
     }
   });
 }
 
 const conversationEdits = [
+  [/this\.onMessage\?\.\(\{\s*msgid,\s*prompt,/g,
+    "this.onMessage?.({ msgid, prompt, attachments: wecomAttachments(body),"],
+  [/if \(msg\.replyContext\.hasMedia && !prompt\) \{[^}]+\}\s*if \(!prompt\.trim\(\)\)/g,
+    "if (!prompt.trim() && !msg.attachments.length)"],
+  [/if \(msg\.replyContext\.chattype === "group"\) \{/g,
+    'if (msg.replyContext.chattype === "group" && prompt.trim()) {'],
   [/prompt,\s*sessionId: msg\.replyContext\.chatid,/g,
-    "prompt, rawPrompt: wecomCommandPrompt(msg.prompt, msg.replyContext.chattype), sessionId: msg.replyContext.chatid,"],
-  [/async handleMessage\(msg, _onDelta\) \{/g,
-    "async handleMessage(msg, _onDelta) { "
-      + "msg = { ...msg, rawPrompt: msg.rawPrompt ?? msg.prompt, "
-      + "prompt: withChannelInstructions(this.opts.instructions, msg.prompt) };"],
-  [/a\.replaceAll\("\{prompt\}", msg\.prompt\)/g, 'a.replaceAll("{prompt}", () => msg.prompt)'],
+    "prompt, attachments: msg.attachments, rawPrompt: wecomCommandPrompt(msg.prompt, msg.replyContext.chattype), sessionId: msg.replyContext.chatid,"],
+  [/const args = this\.opts\.promptVia === "arg" \? this\.opts\.command\.map\([^\n]+\) : this\.opts\.command;/g,
+    ""],
   [/this\.run\(args, msg\.workDir \?\? this\.opts\.workDir, msg\.prompt\)/g,
-    "bridgeSequence(this.opts.context, msg.sessionId, msg.rawPrompt ?? msg.prompt, (environment, reset) => "
-      + 'reset ? { code: 0, stdout: bridgeResetReply, stderr: "" } '
-      + ": this.run(args, msg.workDir ?? this.opts.workDir, msg.prompt, environment))"],
+    "bridgeSequence(this.opts.context, msg.sessionId, msg.attachments?.length ? undefined : msg.rawPrompt ?? msg.prompt, "
+      + "async (environment, reset) => { "
+      + 'if (reset) return { code: 0, stdout: bridgeResetReply, stderr: "" }; '
+      + "const turn = await prepareAttachmentTurn(msg.prompt, msg.attachments ?? [], environment, AbortSignal.timeout(this.opts.timeoutMs)); "
+      + 'if (turn.reply) return { code: 0, stdout: turn.reply, stderr: "" }; '
+      + "const prompt = withChannelInstructions(this.opts.instructions, turn.prompt); "
+      + 'const args = this.opts.promptVia === "arg" ? this.opts.command.map(arg => arg.replaceAll("{prompt}", () => prompt)) : this.opts.command; '
+      + "const result = await this.run(args, msg.workDir ?? this.opts.workDir, prompt, turn.env); "
+      + 'if (result.code === 0 && turn.footer) result.stdout = result.stdout.trimEnd() + turn.footer; return result; })'],
   [/run\(args, cwd, stdinText\) \{\s*return new Promise\(\(resolve, reject\) => \{\s*const child = spawn2\(args\[0\], args\.slice\(1\), \{\s*cwd,\s*env: \{ \.\.\.process\.env,/g,
     "run(args, cwd, stdinText, environment) { return new Promise((resolve, reject) => { "
       + "const child = spawn2(args[0], args.slice(1), { cwd, env: { ...environment,"]

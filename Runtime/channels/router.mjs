@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { prepareAttachmentTurn } from "./attachments.mjs";
 import { resetReply, sequenceConversation } from "./conversations.mjs";
 import { withChannelInstructions } from "./instructions.mjs";
 import { pausedReply } from "./policy.mjs";
@@ -17,10 +18,13 @@ export function splitText(text, limit = 3500) {
   return replies;
 }
 
-export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now()) {
-  return sequenceConversation(config.generic.context, conversation, prompt, (env, reset) => {
+export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now(), attachments = []) {
+  return sequenceConversation(config.generic.context, conversation, attachments.length ? undefined : prompt, async (env, reset) => {
     if (reset) return resetReply;
-    return spawnCommand(config, withChannelInstructions(config.generic.instructions, prompt), stopSignal, env);
+    const turn = await prepareAttachmentTurn(prompt, attachments, env, stopSignal);
+    if (turn.reply) return turn.reply;
+    const answer = await spawnCommand(config, withChannelInstructions(config.generic.instructions, turn.prompt), stopSignal, turn.env);
+    return answer + (turn.footer ?? "");
   }, () => receivedAt);
 }
 
@@ -82,7 +86,7 @@ export function createRouter(config, signal, log, execute = runCommand) {
         const message = pending.shift();
         let answer;
         try {
-          answer = await execute(config, message.text, signal, message.conversation, message.receivedAt);
+          answer = await execute(config, message.text ?? "", signal, message.conversation, message.receivedAt, message.attachments);
         } catch {
           if (signal.aborted) break;
           log("AI 后端执行失败，请检查机器人配置、授权和运行状态。");
@@ -96,7 +100,7 @@ export function createRouter(config, signal, log, execute = runCommand) {
   }
 
   return function accept(message) {
-    if (signal.aborted || !message.text?.trim() ||
+    if (signal.aborted || (!message.text?.trim() && !message.attachments?.length) ||
         !message.key || !message.user || !remember(processed, message.key)) return;
     if (config.access === "disabled") {
       void reply(message, pausedReply(config.disabledReply));

@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createCipheriv } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import testFramework from "node:test";
 import { agentArguments, parseAgentOutput, replyFromAgent } from "../Runtime/agents.mjs";
+import { attachmentLimit } from "../Runtime/channels/attachments.mjs";
 import { resetReply, sequenceConversation } from "../Runtime/channels/conversations.mjs";
 import { prepareSessionPrompt, withChannelInstructions } from "../Runtime/channels/instructions.mjs";
 import { wecomCommandPrompt } from "../Runtime/channels/wecom-commands.mjs";
@@ -21,6 +24,7 @@ const { test } = testFramework;
 const moduleRoot = process.env.BOT_CHANNEL_MODULE_ROOT
   ?? join(homedir(), "Library/Application Support/WeComBotManager/runtime/node_modules");
 const disabledReply = '已暂停，稍后再试。\n自定义内容包含 "$&" 和 `引号`。';
+const demoPNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGNYxXAXK2IYWhIAJUJhwd0MMi4AAAAASUVORK5CYII=", "base64");
 
 test("四种 CLI 预设使用各自的结构化回复和会话参数", async () => {
   const uuid = "d03a569e-a99e-4ea2-82f3-2ed37182a1c9";
@@ -110,6 +114,40 @@ test("没有填写自定义提示时使用默认提示", async () => {
   assert.equal(answer, "当前机器人已暂停 AI 回复，请稍后再试。");
 });
 
+test("纯附件也先判断权限，已授权文件按本机路径传给自定义 CLI", async () => {
+  let downloads = 0;
+  const attachment = { name: "../../报表.csv", load: async () => {
+    downloads++;
+    return { bytes: Buffer.from("商品,数量\nA,42") };
+  } };
+  const signal = new AbortController().signal;
+  const workDir = tmpdir();
+  const command = [process.execPath, "-e", "process.stdout.write(process.env.BOT_CHANNEL_ATTACHMENTS ?? '')"];
+  const config = { workDir, allowedUsers: ["known"], disabledReply,
+    generic: { command, promptVia: "stdin", timeoutMs: 3000 } };
+  const send = (access, user, attachments = [attachment]) => new Promise(resolve => {
+    createRouter({ ...config, access }, signal, assert.fail)({
+      key: "attachment", user, private: true, attachments, reply: async answer => resolve(answer)
+    });
+  });
+  assert.match(await send("allowlist", "unknown"), /尚未加入白名单/);
+  assert.equal(await send("disabled", "known"), disabledReply);
+  assert.equal(downloads, 0);
+  assert.match(await send("everyone", "known", [{ ...attachment, size: attachmentLimit + 1 }]), /超过大小限制/);
+  assert.equal(downloads, 0);
+  const [file] = JSON.parse(await send("everyone", "known"));
+  try {
+    assert.equal(downloads, 1);
+    assert.equal(file.name, "报表.csv");
+    assert.equal(file.kind, "file");
+    assert.equal(await readFile(file.path, "utf8"), "商品,数量\nA,42");
+    assert.equal((await stat(file.path)).mode & 0o777, 0o600);
+    assert.equal((await stat(dirname(file.path))).mode & 0o777, 0o700);
+  } finally {
+    await rm(dirname(file.path), { recursive: true, force: true });
+  }
+});
+
 test("自定义 CLI 的字面参数与多字节消息", async () => {
   const signal = new AbortController().signal;
   const prompt = "你好，$& $(no-execution)";
@@ -182,7 +220,9 @@ test("内置后端跨进程续聊只传一次提示词，后端会话丢失后�
       "if (openMaus) {",
       "  console.log(JSON.stringify({ threadId: id, reply: { text: prompt } }));",
       "} else {",
-      "  writeFileSync(args[args.indexOf(\"--output-last-message\") + 1], prompt);",
+      "  const images = args.filter(arg => arg.startsWith(\"--image=\"));",
+      "  const output = images.length ? JSON.stringify({ images, prompt, resumed, input: args.at(-1) }) : prompt;",
+      "  writeFileSync(args[args.indexOf(\"--output-last-message\") + 1], output);",
       "  console.log(JSON.stringify({ type: \"thread.started\", thread_id: id }));",
       "}"
     ].join("\n"), { mode: 0o700 });
@@ -190,13 +230,13 @@ test("内置后端跨进程续聊只传一次提示词，后端会话丢失后�
     const updated = "# 角色\n更新后的渠道角色";
     for (const kind of ["openmausbot", "codex"]) {
       const args = kind === "openmausbot" ? ["Fixture Bot", "name"] : [""];
-      const send = (prompt, instructions = original) => runCommand({
+      const send = (prompt, instructions = original, attachments = []) => runCommand({
         workDir: directory,
         generic: {
           command: [process.execPath, backend, kind, cli, ...args],
           promptVia: "stdin", timeoutMs: 4000, context: { directory, scope: kind, expiryHours: 24, instructions }
         }
-      }, prompt, signal, "fixtures");
+      }, prompt, signal, "fixtures", Date.now(), attachments);
       assert.match(await send("第一轮"), /原始渠道角色/u);
       assert.equal(await send("第二轮"), "第二轮");
       assert.match(await send("更新后首轮", updated), /更新后的渠道角色/u);
@@ -206,6 +246,25 @@ test("内置后端跨进程续聊只传一次提示词，后端会话丢失后�
       assert.equal(await send("后端恢复后续聊", updated), "后端恢复后续聊");
       assert.equal(await send("/new", updated), resetReply);
       assert.match(await send("手动重开后首轮", updated), /更新后的渠道角色/u);
+      if (kind === "codex") {
+        const images = [{ name: "截图", load: async () => ({ bytes: demoPNG }) },
+          { name: "截图", load: async () => ({ bytes: demoPNG }) }];
+        for (const [caption, shouldResume] of [["/new", true], ["", false]]) {
+          if (!shouldResume) assert.equal(await send("/new", updated), resetReply);
+          const result = JSON.parse(await send(caption, updated, images));
+          const paths = result.images.map(arg => arg.slice("--image=".length));
+          try {
+            assert.equal(paths.length, 2);
+            assert.notEqual(paths[0], paths[1]);
+            assert.equal(result.input, "-");
+            assert.equal(Boolean(result.resumed), shouldResume);
+            assert.match(result.prompt, shouldResume ? /^\/new/u : /请查看本条消息的附件/u);
+            for (const path of paths) assert.deepEqual(await readFile(path), demoPNG);
+          } finally {
+            await rm(dirname(paths[0]), { recursive: true, force: true });
+          }
+        }
+      }
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -289,6 +348,11 @@ test("飞书只接收单聊及群聊提及，并引用原消息回复", async ()
   channel.disconnect = async () => {};
   channel.botIdentity = { openId: "bot" };
   channel.send = async (...args) => { sent.push(args); };
+  const downloads = [];
+  channel.rawClient = { im: { v1: { messageResource: { get: async request => {
+    downloads.push(request);
+    return { getReadableStream: () => Readable.from([demoPNG]) };
+  } } } } };
   const disconnect = await connectFeishu(
     { credentials: { id: "cli_test", secret: "dummy" } },
     { accept: event => events.push(event), signal: new AbortController().signal,
@@ -306,6 +370,12 @@ test("飞书只接收单聊及群聊提及，并引用原消息回复", async ()
   assert.equal(events[0].text, "问答");
   await events[0].reply("你好");
   assert.deepEqual(sent, [["g", { text: "你好" }, { replyTo: "m" }]]);
+  channel.emit("message", { ...message, messageId: "om_media", chatType: "p2p", rawContentType: "image",
+    resources: [{ type: "image", fileKey: "img_v2_demo" }] });
+  assert.equal(events[1].text, "");
+  assert.equal(downloads.length, 0);
+  assert.deepEqual((await events[1].attachments[0].load(new AbortController().signal, attachmentLimit)).bytes, demoPNG);
+  assert.deepEqual(downloads, [{ path: { message_id: "om_media", file_key: "img_v2_demo" }, params: { type: "image" } }]);
   assert.deepEqual(options, [{ requireMention: true, dmMode: "open", respondToMentionAll: false }, "connected"]);
   await disconnect();
 });
@@ -315,6 +385,7 @@ test("Slack 先确认事件、过滤普通群聊和自身消息，再在原线�
   const received = [];
   const replies = [];
   const socket = new EventEmitter();
+  const downloads = [];
   socket.start = async () => { socket.emit("connected"); };
   socket.disconnect = async () => {};
   const disconnect = await connectSlack(
@@ -327,6 +398,11 @@ test("Slack 先确认事件、过滤普通群聊和自身消息，再在原线�
         auth = { test: async () => ({ user_id: "UBOT", team_id: "T" }) };
         chat = { postMessage: async message => { replies.push(message); } };
       }
+    },
+    async (url, options) => {
+      downloads.push({ url, authorization: options.headers.Authorization });
+      if (url.endsWith("/redirect")) return new Response(null, { status: 302, headers: { location: "https://example.test/file" } });
+      return new Response(demoPNG);
     }
   );
   const base = { user: "USER", text: "hello", ts: "123.45", thread_ts: "123", channel: "C123" };
@@ -345,6 +421,22 @@ test("Slack 先确认事件、过滤普通群聊和自身消息，再在原线�
   await received[0].reply("answer");
   assert.equal(replies[0].channel, "C123");
   assert.equal(replies[0].thread_ts, "123");
+  send("message", { ...base, text: "", channel: "D123", ts: "456", subtype: "file_share", files: [
+    { id: "F1", name: "image.png", url_private: "https://files.slack.com/image.png" },
+    { id: "F2", url_private: "https://files.slack.com.example.test/file" },
+    { id: "F3", url_private: "https://files.slack.com/redirect" }
+  ] });
+  await delay(1);
+  assert.equal(downloads.length, 0);
+  const [image, offsite, redirect] = received[1].attachments;
+  const signal = new AbortController().signal;
+  assert.deepEqual((await image.load(signal, attachmentLimit)).bytes, demoPNG);
+  await assert.rejects(offsite.load(signal, attachmentLimit), /地址无效/);
+  await assert.rejects(redirect.load(signal, attachmentLimit), /授权站点/);
+  assert.deepEqual(downloads, [
+    { url: "https://files.slack.com/image.png", authorization: "Bearer xoxb-test" },
+    { url: "https://files.slack.com/redirect", authorization: "Bearer xoxb-test" }
+  ]);
   await disconnect();
 });
 
@@ -356,29 +448,37 @@ test("Telegram 长轮询、群聊匹配以及原消息回复", async () => {
   let polling = 0;
   const message = { from: { id: 32 }, chat: { id: -45, type: "supergroup" }, message_id: 19 };
   const fetchAPI = async (url, options) => {
+    if (url.includes("/file/")) return new Response(demoPNG);
     const method = url.split("/").at(-1);
     const data = JSON.parse(options.body);
     requests.push({ method, data });
     if (method === "getMe") return Response.json({ ok: true, result: { id: 1, username: "TestBot" } });
     if (method === "sendMessage") return Response.json({ ok: true, result: {} });
+    if (method === "getFile") return Response.json({ ok: true, result: { file_path: "photos/image.png" } });
     if (polling++ > 0) {
       await events[0].reply("answer");
+      assert.deepEqual((await events[1].attachments[0].load(stop.signal, attachmentLimit)).bytes, demoPNG);
       stop.abort();
       return Response.json({ ok: true, result: [] });
     }
     return Response.json({ ok: true, result: [
       { update_id: 1, message: { ...message, text: "@TestBotOther ignored" } },
       { update_id: 2, message: { ...message, text: "@TestBot hello" } },
-      { update_id: 3, message: { ...message, text: "@TestBot self", from: { id: 1, is_bot: true } } }
+      { update_id: 3, message: { ...message, text: "@TestBot self", from: { id: 1, is_bot: true } } },
+      { update_id: 4, message: { ...message, caption: "@TestBot 看图", photo: [
+        { file_id: "small" }, { file_id: "large" }
+      ] } }
     ] });
   };
   await runTelegram({ credentials: { secret: "123:dummy" } },
     { signal: stop.signal, accept: message => events.push(message), log: assert.fail,
       status: status => statuses.push(status) }, fetchAPI);
   assert.deepEqual(statuses, ["connected"]);
-  assert.equal(events.length, 1);
+  assert.equal(events.length, 2);
   assert.equal(events[0].text, "hello");
-  assert.equal(requests.filter(r => r.method === "getUpdates")[1].data.offset, 4);
+  assert.equal(events[1].text, "看图");
+  assert.equal(requests.filter(r => r.method === "getUpdates")[1].data.offset, 5);
+  assert.equal(requests.find(r => r.method === "getFile").data.file_id, "large");
   const reply = requests.find(r => r.method === "sendMessage").data;
   assert.equal(reply.chat_id, -45);
   assert.equal(reply.reply_parameters.message_id, 19);
@@ -391,11 +491,35 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
     const dir = await mkdtemp(join(tmpdir(), "wecom-routing-test-"));
     const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     const sockets = new Set();
+    const downloadedPaths = [];
+    const key = Buffer.alloc(32, 9);
+    const report = Buffer.from("姓名,数量\n样例,42");
+    function encrypt(bytes) {
+      const padding = 32 - bytes.length % 32;
+      const cipher = createCipheriv("aes-256-cbc", key, key.subarray(0, 16));
+      cipher.setAutoPadding(false);
+      return Buffer.concat([cipher.update(Buffer.concat([bytes, Buffer.alloc(padding, padding)])), cipher.final()]);
+    }
+    const origin = "https://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com";
+    const image = { msgtype: "image", image: { url: origin + "/mock-image", aeskey: key.toString("hex") } };
+    const file = { msgtype: "file", file: { url: origin + "/mock-file", aeskey: key.toString("base64") } };
     let bridge;
     let timeout;
     try {
       await once(server, "listening");
       const configuration = join(dir, "channel.json");
+      const preload = join(dir, "media-fetch.mjs");
+      const downloadLog = join(dir, "downloaded.log");
+      await writeFile(preload, `import { appendFileSync } from "node:fs";
+globalThis.fetch = async url => {
+  appendFileSync(${JSON.stringify(downloadLog)}, url + "\\n");
+  if (url === ${JSON.stringify(image.image.url)}) return new Response(Buffer.from("${encrypt(demoPNG).toString("base64")}", "base64"));
+  if (url === ${JSON.stringify(file.file.url)}) return new Response(Buffer.from("${encrypt(report).toString("base64")}", "base64"), {
+    headers: { "content-disposition": "attachment; filename*=UTF-8''%E6%8A%A5%E8%A1%A8.csv" }
+  });
+  throw new Error("意外的下载地址");
+};
+`);
       await writeFile(configuration, JSON.stringify({
         logLevel: "error",
         disabledReply,
@@ -419,12 +543,39 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
             if (frame.cmd === "aibot_subscribe") {
               socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "msg" },
                 body: { msgid: "msg", chattype: "single", from: { userid: "unknown" },
-                  msgtype: "text", text: { content: "hello" } } }));
+                  ...(access === "everyone" ? { msgtype: "text", text: { content: "hello" } } : image) } }));
             }
             if (frame.body?.stream?.finish) {
               const reply = frame.body.stream.content;
               if (requestID === "msg" && access === "everyone" &&
                   reply === "input " + withChannelInstructions("# 企微专用规则\n保留字面值 $&", "hello")) {
+                socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "media" },
+                  body: { msgid: "media", chattype: "group", chatid: "group", from: { userid: "unknown" }, msgtype: "mixed",
+                    mixed: { msg_item: [{ msgtype: "text", text: { content: "@Test Bot 看附件" } }, image] },
+                    quote: file } }));
+              } else if (requestID === "media") {
+                try {
+                  assert.match(reply, /@Test Bot 看附件/);
+                  const attachments = reply.split("\n").filter(line => line.startsWith('> {"name"'))
+                    .map(line => JSON.parse(line.slice(2)));
+                  downloadedPaths.push(...attachments.map(attachment => dirname(attachment.path)));
+                  assert.deepEqual(attachments.map(attachment => [attachment.name, attachment.kind]),
+                    [["attachment.png", "image"], ["报表.csv", "file"]]);
+                } catch (error) {
+                  reject(error);
+                  return;
+                }
+                socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "pure" },
+                  body: { msgid: "pure", chattype: "group", chatid: "group", from: { userid: "unknown" }, ...image } }));
+              } else if (requestID === "pure") {
+                try {
+                  assert.match(reply, /请查看本条消息的附件/);
+                  const json = reply.split("\n").find(line => line.startsWith('> {"name"'));
+                  downloadedPaths.push(dirname(JSON.parse(json.slice(2)).path));
+                } catch (error) {
+                  reject(error);
+                  return;
+                }
                 socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "reset" },
                   body: { msgid: "reset", chattype: "group", chatid: "group",
                     from: { userid: "unknown" }, msgtype: "text", text: { content: "@Test Bot /new" } } }));
@@ -435,18 +586,26 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
         });
       });
       bridge = spawn(process.execPath,
-        [fileURLToPath(new URL("../Runtime/wecom-entry.mjs", import.meta.url)),
+        ["--import", preload, fileURLToPath(new URL("../Runtime/wecom-entry.mjs", import.meta.url)),
           join(moduleRoot, "wecom-agent-bridge/dist/index.js"), access, "start", "--config", configuration],
         { stdio: "ignore" });
       const result = await answer;
-      if (access === "everyone") assert.equal(result, resetReply);
-      else if (access === "disabled") assert.equal(result, disabledReply);
-      else assert.match(result, /没有使用这个 bot 的权限/);
+      if (access === "everyone") {
+        assert.equal(result, resetReply);
+        assert.equal(await readFile(downloadLog, "utf8"), [image.image.url, file.file.url, image.image.url, ""].join("\n"));
+        assert.deepEqual(await readFile(join(downloadedPaths[0], "1-attachment.png")), demoPNG);
+        assert.deepEqual(await readFile(join(downloadedPaths[1], "2-报表.csv")), report);
+      } else {
+        if (access === "disabled") assert.equal(result, disabledReply);
+        else assert.match(result, /没有使用这个 bot 的权限/);
+        await assert.rejects(stat(downloadLog), { code: "ENOENT" });
+      }
     } finally {
       clearTimeout(timeout);
       bridge?.kill("SIGTERM");
       for (const connection of sockets) connection.terminate();
       server.close();
+      for (const path of new Set(downloadedPaths)) await rm(path, { recursive: true, force: true });
       await rm(dir, { recursive: true, force: true });
     }
   });

@@ -12,6 +12,7 @@ function cleanEnvironment(instructions) {
   delete env.BOT_CHANNEL_CONVERSATION_KEY;
   delete env.BOT_CHANNEL_SESSION_DIRECTORY;
   delete env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
+  delete env.BOT_CHANNEL_ATTACHMENTS;
   if (instructions) env.BOT_CHANNEL_SESSION_INSTRUCTIONS = instructions;
   return env;
 }

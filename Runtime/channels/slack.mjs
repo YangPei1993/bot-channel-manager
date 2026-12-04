@@ -1,9 +1,29 @@
+import { downloadAttachment } from "./attachments.mjs";
 import { splitText } from "./router.mjs";
 
-export async function connectSlack(config, context, sdk) {
+export async function connectSlack(config, context, sdk, fetcher = fetch) {
   const { accept, signal, log, status } = context;
   const web = new sdk.WebClient(config.credentials.secret, { logLevel: "error", timeout: 12_000, retryConfig: { retries: 1 } });
   const socket = new sdk.SocketModeClient({ appToken: config.credentials.appToken, logLevel: "error" });
+
+  function slackAttachments(files) {
+    return (Array.isArray(files) ? files : []).filter(file => file?.id).map(file => ({
+      name: file.name,
+      size: file.size,
+      load: async (downloadSignal, limit) => {
+        const metadata = file.url_private_download || file.url_private ? file
+          : (await web.files.info({ file: file.id })).file;
+        if (!metadata || metadata.is_external || metadata.mode === "external" || metadata.filetype === "remote") {
+          throw new Error("附件并非由 Slack 托管。");
+        }
+        const data = await downloadAttachment(metadata.url_private_download ?? metadata.url_private, {
+          allowHost: host => host === "files.slack.com", signal: downloadSignal, limit, fetcher,
+          headers: { Authorization: "Bearer " + config.credentials.secret }
+        });
+        return { ...data, name: metadata.name || data.name };
+      }
+    }));
+  }
 
   try {
     const identity = await web.auth.test();
@@ -28,11 +48,14 @@ export async function connectSlack(config, context, sdk) {
       const workspace = body?.context_team_id ?? body?.team_id;
       if (type !== "events_api" || workspace !== identity.team_id ||
           !["message", "app_mention"].includes(event?.type)) return;
-      if (event.bot_id || event.subtype || !event.user || event.user === identity.user_id ||
-          !event.text || !event.channel || !event.ts) return;
+      if (event.bot_id || (event.subtype && event.subtype !== "file_share") || !event.user ||
+          event.user === identity.user_id || !event.channel || !event.ts) return;
       const privateChat = event.channel_type === "im" || event.channel.startsWith("D");
       const marker = "<@" + identity.user_id + ">";
-      if (!privateChat && (event.type !== "app_mention" || !event.text.includes(marker))) return;
+      const content = event.text ?? "";
+      if (!privateChat && ((event.type !== "app_mention" && event.subtype !== "file_share") ||
+          !content.includes(marker))) return;
+      const attachments = slackAttachments(event.files);
 
       const thread = event.thread_ts ?? (privateChat ? null : event.ts);
       accept({
@@ -40,7 +63,8 @@ export async function connectSlack(config, context, sdk) {
         conversation: JSON.stringify([event.channel, thread]),
         user: event.user,
         private: privateChat,
-        text: event.text.replaceAll(marker, "").trim(),
+        text: content.replaceAll(marker, "").trim(),
+        attachments,
         reply: async answer => {
           for (const chunk of splitText(answer)) {
             await web.chat.postMessage({

@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { downloadAttachment } from "./attachments.mjs";
 import { splitText } from "./router.mjs";
 
 class TelegramError extends Error {
@@ -27,6 +28,29 @@ export async function runTelegram(config, context, fetchAPI = fetch) {
     return result.result;
   }
 
+  function attachmentsFor(message) {
+    const photo = message.photo?.at(-1);
+    const file = message.document ?? photo;
+    if (!file?.file_id) return [];
+    return [{
+      name: file.file_name,
+      size: file.file_size,
+      load: async (downloadSignal, limit) => {
+        const result = await api("getFile", { file_id: file.file_id });
+        const parts = result?.file_path?.split("/");
+        if (!parts?.length || parts.some(part => !part || part === "." || part === "..")) {
+          throw new Error("Telegram 未返回可用的文件路径。");
+        }
+        const url = "https://api.telegram.org/file/bot" + config.credentials.secret + "/" +
+          parts.map(encodeURIComponent).join("/");
+        const data = await downloadAttachment(url, {
+          allowHost: host => host === "api.telegram.org", signal: downloadSignal, limit, fetcher: fetchAPI
+        });
+        return { ...data, name: data.name ?? parts.at(-1) };
+      }
+    }];
+  }
+
   let bot;
   try {
     bot = await api("getMe", {});
@@ -52,20 +76,24 @@ export async function runTelegram(config, context, fetchAPI = fetch) {
         if (!Number.isSafeInteger(update.update_id)) continue;
         offset = Math.max(update.update_id + 1, offset ?? 0);
         const message = update.message;
-        if (!message?.from || message.from.is_bot || !message.text || !message.chat?.id) continue;
+        if (!message?.from || message.from.is_bot || !message.chat?.id) continue;
         const privateChat = message.chat.type === "private";
         const isGroup = ["group", "supergroup"].includes(message.chat.type);
         if (!privateChat && !isGroup) continue;
-        const reset = message.text.trim().toLowerCase() === "/new@" + bot.username.toLowerCase();
-        const addressed = reset || message.text.search(mention) !== -1 || message.reply_to_message?.from?.id === bot.id;
+        const attachments = attachmentsFor(message);
+        const content = message.text ?? message.caption ?? "";
+        if (!content.trim() && !attachments.length) continue;
+        const reset = !attachments.length && content.trim().toLowerCase() === "/new@" + bot.username.toLowerCase();
+        const addressed = reset || content.search(mention) !== -1 || message.reply_to_message?.from?.id === bot.id;
         if (!privateChat && !addressed) continue;
-        const text = reset ? "/new" : message.text.replaceAll(mention, value => value.startsWith("@") ? "" : value[0]).trim();
+        const text = reset ? "/new" : content.replaceAll(mention, value => value.startsWith("@") ? "" : value[0]).trim();
         accept({
           key: String(update.update_id),
           conversation: JSON.stringify([message.chat.id, message.is_topic_message ? message.message_thread_id : null]),
           user: String(message.from.id),
           private: privateChat,
           text,
+          attachments,
           reply: async answer => {
             for (const chunk of splitText(answer)) {
               await api("sendMessage", {

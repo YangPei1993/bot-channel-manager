@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { attachmentEnvKey } from "./channels/attachments.mjs";
 import { sessionStore } from "./channels/conversations.mjs";
 import { prepareSessionPrompt } from "./channels/instructions.mjs";
 import { replyFromAgent } from "./agents.mjs";
@@ -80,12 +81,15 @@ async function replyFromCodex(text) {
     const args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json",
       "--output-last-message", lastMessage];
     if (target) args.push("--model", target);
+    const attachments = JSON.parse(process.env[attachmentEnvKey] ?? "[]");
+    const imageArgs = attachments.filter(file => file.kind === "image").map(file => "--image=" + file.path);
     const session = await store.get();
     let turn = prepareSessionPrompt(channelInstructions, text, session?.instructionsRevision);
-    let result = await run(cli, [...args, ...(session ? ["resume", session.id] : []), "-"], turn.prompt);
+    const imageOptions = imageArgs.length ? [...imageArgs, "--"] : [];
+    let result = await run(cli, [...args, ...(session ? ["resume", session.id] : []), ...imageOptions, "-"], turn.prompt);
     if (session && result.code !== 0 && result.errors.includes("no rollout found for thread id " + session.id)) {
       turn = prepareSessionPrompt(channelInstructions, text);
-      result = await run(cli, [...args, "-"], turn.prompt);
+      result = await run(cli, [...args, ...imageOptions, "-"], turn.prompt);
     }
     await store.set(startedThread(result.text), result.code === 0 ? turn.revision : undefined);
     if (result.code !== 0) throw new Error("Codex 未能完成回复，请检查登录、模型和工作目录。");

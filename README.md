@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
   <h1>机器人渠道管理</h1>
   <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
-  <p>macOS · SwiftUI · 1.6.1 · MIT</p>
+  <p>macOS · SwiftUI · 1.7.0 · MIT</p>
 </div>
 
 在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
@@ -35,6 +35,16 @@ cd bot-channel-manager
 | Slack | Bot Token（`xoxb-`）、App Token（`xapp-`） | 启用 Socket Mode，给 App Token 授予 `connections:write`，给 Bot 授予 `chat:write`、`im:history`、`app_mentions:read`。订阅 `app_mention` 和 `message.im`，安装应用到工作区。要支持私聊，在 App Home 启用消息标签。[Slack Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) |
 
 飞书、Telegram 和 Slack 支持私聊及群内 `@机器人` 的文字消息。Telegram 还支持回复机器人的消息，Slack 的群聊回复留在原线程。校验配置会检查凭证格式、依赖和后端参数，实际收发请通过平台客户端验证。
+
+## 图片和文件
+
+企业微信、飞书、Telegram 和 Slack 可接收用户发送的图片、文件及同条消息里的文字。私聊可直接发送附件。群聊需要在包含附件的消息中按平台规则提及机器人。Telegram 也可通过回复机器人的消息提交附件。飞书应用需具备[读取消息资源的权限](https://open.feishu.cn/document/server-docs/im-v1/message/get-2)。Slack 需要为机器人添加 `files:read`，并重新安装应用以授权，支持 [Slack 托管的文件](https://docs.slack.dev/messaging/working-with-files/#downloading-files)。
+
+企业微信支持引用图片或文件后提问。若群里单发文件时平台未推送给机器人，可以引用该文件并 `@机器人`，或直接发到私聊。
+
+- Codex 原生接收 PNG、JPEG、GIF 和 WebP 图片。其他文件通过本机路径交给 AI 读取。
+- OpenMausBot 和其他预设也接收本机附件路径，读取能力取决于后端能否访问本机文件。自定义 CLI 可从 `BOT_CHANNEL_ATTACHMENTS` 读取附件清单，每项包含 `name`、`path`、`kind` 和 `size`（字节）。
+- 每条消息可处理 4 个附件，单个最多 20 MiB，合计最多 40 MiB，并受渠道自身限制。附件下载到系统临时目录。后续处理附件时会定期清理超过 24 小时的缓存。
 
 ## 权限与暂停提示
 
@@ -99,6 +109,6 @@ BOT_CHANNEL_MODULE_ROOT="$HOME/Library/Application Support/WeComBotManager/runti
   node --test Tests/channels.test.mjs
 ```
 
-测试覆盖权限判断、停用回复、会话隔离和闲置过期、`/new`、各平台的消息路由，以及企微通用适配器的回环收发。
+测试覆盖权限判断、停用回复、会话隔离和闲置过期、`/new`、各平台的消息路由与附件下载，以及企微通用适配器的回环收发。
 
 本项目采用 [MIT 许可证](LICENSE)。运行时依赖遵循各自的许可证。

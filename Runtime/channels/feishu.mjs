@@ -1,4 +1,31 @@
+import { addAbortSignal } from "node:stream";
+import { readAttachment, responseFilename } from "./attachments.mjs";
 import { splitText } from "./router.mjs";
+
+function feishuAttachments(channel, message) {
+  return (message.resources ?? []).filter(resource => ["image", "file"].includes(resource.type) &&
+    typeof resource.fileKey === "string" && /^[A-Za-z0-9_-]+$/u.test(resource.fileKey)).map(resource => ({
+    name: resource.fileName,
+    load: async (signal, limit) => {
+      // 接收的附件属于原消息，使用消息资源接口下载。
+      const result = await channel.rawClient.im.v1.messageResource.get({
+        path: { message_id: message.messageId, file_key: resource.fileKey },
+        params: { type: resource.type }
+      });
+      const stream = addAbortSignal(AbortSignal.any([signal, AbortSignal.timeout(20_000)]), result.getReadableStream());
+      const bytes = await readAttachment(stream, result.headers?.["content-length"], limit);
+      const disposition = result.headers?.["content-disposition"];
+      if (!disposition && result.headers?.["content-type"]?.startsWith("application/json")) {
+        let payload;
+        try { payload = JSON.parse(bytes.toString("utf8")); } catch {}
+        if (typeof payload?.code === "number" && payload.code >= 200_000 && typeof payload.msg === "string") {
+          throw new Error("飞书未返回消息资源。");
+        }
+      }
+      return { bytes, name: responseFilename(disposition) };
+    }
+  }));
+}
 
 export async function connectFeishu(config, context, sdk) {
   const { signal, accept, log, status } = context;
@@ -15,7 +42,7 @@ export async function connectFeishu(config, context, sdk) {
   channel.on("reconnected", () => status("connected"));
   channel.on("error", () => log("飞书消息处理失败，请检查应用的消息事件订阅。"));
   channel.on("message", message => {
-    if (message.rawContentType !== "text" || message.raw?.sender?.sender_type !== "user" ||
+    if (!["text", "post", "image", "file"].includes(message.rawContentType) || message.raw?.sender?.sender_type !== "user" ||
         message.senderId === channel.botIdentity?.openId) return;
     const privateChat = message.chatType === "p2p";
     if (!privateChat && (message.chatType !== "group" || !message.mentionedBot)) return;
@@ -24,7 +51,8 @@ export async function connectFeishu(config, context, sdk) {
       conversation: JSON.stringify([message.chatId, message.threadId ?? null]),
       user: message.senderId,
       private: privateChat,
-      text: message.content,
+      text: ["image", "file"].includes(message.rawContentType) ? "" : message.content,
+      attachments: feishuAttachments(channel, message),
       reply: async answer => {
         for (const chunk of splitText(answer)) {
           await channel.send(message.chatId, { text: chunk }, { replyTo: message.messageId });
