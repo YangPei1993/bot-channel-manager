@@ -7,11 +7,12 @@ const names = {
   cursor: "Cursor Agent"
 };
 
-export function agentArguments(kind, model, session, prompt) {
+export function agentArguments(kind, model, session, prompt, streaming = false) {
   const selectedModel = model ? ["--model", model] : [];
   switch (kind) {
     case "claude":
-      return ["--print", "--output-format", "json", "--permission-mode", "plan",
+      return ["--print", "--output-format", streaming ? "stream-json" : "json", "--permission-mode", "plan",
+        ...(streaming ? ["--verbose", "--include-partial-messages"] : []),
         ...selectedModel, ...(session ? ["--resume", session] : []), "--", prompt];
     case "gemini":
       return ["--output-format", "stream-json", "--approval-mode", "plan",
@@ -67,10 +68,29 @@ export function parseAgentOutput(kind, output) {
   throw new Error("不支持的 AI 后端。");
 }
 
-export async function replyFromAgent(kind, cli, model, prompt, store, run, instructions) {
+function observeAgent(kind, preview) {
+  let text = "";
+  return event => {
+    let delta;
+    if (kind === "gemini" && event?.type === "message" && event.role === "assistant") {
+      if (typeof event.content === "string") delta = event.content;
+    } else if (kind === "opencode" && event?.type === "text" && typeof event.part?.text === "string") {
+      delta = (text ? "\n\n" : "") + event.part.text;
+    } else if (kind === "claude" && event?.type === "stream_event" && event.event?.type === "content_block_delta" &&
+               event.event.delta?.type === "text_delta") {
+      delta = event.event.delta.text;
+    }
+    if (typeof delta !== "string" || !delta || text.length >= 24_000) return;
+    text += delta;
+    preview(text);
+  };
+}
+
+export async function replyFromAgent(kind, cli, model, prompt, store, run, instructions, preview) {
   const session = await store.get();
   const turn = prepareSessionPrompt(instructions, prompt, session?.instructionsRevision);
-  const { code, text: output, errors = "" } = await run(cli, agentArguments(kind, model, session?.id, turn.prompt), "");
+  const { code, text: output, errors = "" } = await run(cli,
+    agentArguments(kind, model, session?.id, turn.prompt, Boolean(preview)), "", preview && observeAgent(kind, preview));
   const { id, text, failed } = parseAgentOutput(kind, output);
   const needsTrust = /Workspace Trust Required|Approval mode overridden.*not trusted/i.test(errors);
   const succeeded = code === 0 && !failed && !needsTrust && typeof text === "string" && text.trim().length > 0;

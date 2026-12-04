@@ -4,6 +4,7 @@ import { resetReply, sequenceConversation } from "./conversations.mjs";
 import { withChannelInstructions } from "./instructions.mjs";
 import { pausedReply } from "./policy.mjs";
 import { backendFailure } from "./request-log.mjs";
+import { observePreview, streamFlag, streamingEnabled } from "./streaming.mjs";
 
 export function splitText(text, limit = 3500) {
   const replies = [];
@@ -19,7 +20,7 @@ export function splitText(text, limit = 3500) {
   return replies;
 }
 
-export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now(), attachments = [], audit) {
+export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now(), attachments = [], audit, update) {
   return sequenceConversation(config.generic.context, conversation, attachments.length ? undefined : prompt, async (env, reset) => {
     audit?.bindSession(env);
     if (reset) {
@@ -33,29 +34,32 @@ export function runCommand(config, prompt, stopSignal, conversation, receivedAt 
     }
     if (turn.files) audit?.attachments(turn.files);
     audit?.start();
-    const answer = await spawnCommand(config, withChannelInstructions(config.generic.instructions, turn.prompt), stopSignal, turn.env);
+    const answer = await spawnCommand(config, withChannelInstructions(config.generic.instructions, turn.prompt),
+      stopSignal, turn.env, update);
     audit?.finish("success");
     return answer + (turn.footer ?? "");
   }, () => receivedAt);
 }
 
-function spawnCommand(config, prompt, stopSignal, env) {
-  const { command, promptVia, timeoutMs } = config.generic;
+function spawnCommand(config, prompt, stopSignal, env, update) {
+  const { command, promptVia, timeoutMs, streamSource } = config.generic;
+  const previews = update && streamSource === "events";
   const args = promptVia === "stdin"
     ? command.slice(1) : command.slice(1).map(argument => argument.replaceAll("{prompt}", () => prompt));
   const signal = AbortSignal.any([stopSignal, AbortSignal.timeout(timeoutMs)]);
   return new Promise((resolve, reject) => {
     const child = spawn(command[0], args, {
       cwd: config.workDir,
-      env,
+      env: { ...env, [streamFlag]: previews ? "1" : "0" },
       shell: false,
       signal,
-      stdio: ["pipe", "pipe", "ignore"]
+      stdio: ["pipe", "pipe", "ignore", previews ? "pipe" : "ignore"]
     });
     let output = "";
     child.stdout.setEncoding("utf8").on("data", chunk => {
       output += chunk.slice(0, Math.max(0, 24_000 - output.length));
     });
+    observePreview(child, streamSource, update);
     child.stdin.on("error", () => {});
     child.on("error", reject);
     child.on("close", code => {
@@ -80,11 +84,15 @@ export function createRouter(config, signal, log, execute = runCommand, requestL
     return true;
   }
 
-  async function reply(message, text) {
-    if (signal.aborted) return;
+  async function reply(message, text, streaming) {
+    if (signal.aborted) {
+      streaming?.cancel();
+      return;
+    }
     message.audit?.prepareReply(text);
     try {
-      await message.reply(text);
+      if (streaming) await streaming.finish(text);
+      else await message.reply(text);
       message.audit?.deliver("sent");
     } catch (error) {
       message.audit?.deliver(signal.aborted || error?.name === "AbortError" ? "interrupted" : "failed");
@@ -98,17 +106,21 @@ export function createRouter(config, signal, log, execute = runCommand, requestL
     try {
       while (pending.length && !signal.aborted) {
         const message = pending.shift();
+        const streaming = message.streaming && streamingEnabled(config) ? message.streaming() : undefined;
         let answer;
         try {
           answer = await execute(config, message.text ?? "", signal, message.conversation,
-            message.receivedAt, message.attachments, message.audit);
+            message.receivedAt, message.attachments, message.audit, streaming?.update);
         } catch (error) {
           message.audit?.finish(signal.aborted ? "interrupted" : backendFailure(error));
-          if (signal.aborted) break;
+          if (signal.aborted) {
+            streaming?.cancel();
+            break;
+          }
           log("AI 后端执行失败，请检查机器人配置、授权和运行状态。");
           answer = "AI 暂时无法回答，请让管理员检查后端配置。";
         }
-        await reply(message, answer);
+        await reply(message, answer, streaming);
       }
     } finally {
       active = false;

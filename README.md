@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
   <h1>机器人渠道管理</h1>
   <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
-  <p>macOS · SwiftUI · 1.8.1 · MIT</p>
+  <p>macOS · SwiftUI · 1.9.2 · MIT</p>
 </div>
 
 在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
@@ -73,6 +73,15 @@ cd bot-channel-manager
 
 自定义 CLI 每轮接收完整提示词，便于无会话记忆的脚本使用。文件和命令等工具权限由所选后端的运行模式控制。
 
+## 流式回复
+
+在渠道详情切换「流式回复」。该选项按渠道自动保存，默认关闭，从下一条请求开始生效。开启后，企业微信更新原回复，飞书使用流式卡片，Slack 在原线程内更新消息。Telegram 私聊使用草稿预览，群聊更新同一条回复。渠道不支持预览或预览失败时，会尝试发送完整回复。
+
+企微在开始处理消息时显示等待动画。关闭流式回复后，等任务完成再一次显示正文。
+企微渠道开启流式回复时，Codex 在处理期间生成的进度说明也会显示在回复气泡里，正式答案开始后更新为正文。
+
+Codex 通过本机 app-server 转发正文增量并继续使用只读模式。OpenMausBot 读取当前任务会话的实时正文事件，Claude Code、Gemini CLI 和 OpenCode 使用各自的结构化输出，自定义 CLI 使用它的标准输出。Cursor Agent 和只提供完整回复的后端，在生成完成后发送结果。
+
 ## AI 后端
 
 打开左侧的「本机 CLI」可以查看检测结果、版本和路径。应用启动时会检测常见的 Homebrew、npm 和用户目录安装，也可手动重新检测。安装按钮使用厂商的 npm 包，安装在本工具的用户目录。完成安装后，按界面给出的命令在终端登录，再把 CLI 添加为机器人并绑定渠道。
@@ -117,7 +126,7 @@ swift build
 swift test
 ./script/build_and_run.sh
 BOT_CHANNEL_MODULE_ROOT="$HOME/Library/Application Support/WeComBotManager/runtime/node_modules" \
-  node --test Tests/channels.test.mjs
+  node --test Tests/*.test.mjs
 ```
 
 测试覆盖权限判断、停用回复、会话隔离和闲置过期、`/new`、各平台的消息路由与附件下载，以及企微通用适配器的回环收发。

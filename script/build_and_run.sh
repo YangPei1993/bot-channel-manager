@@ -15,6 +15,7 @@ swift "$root/script/quit_app.swift" "$bundle_id"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 install -m 755 "$build_binary" "$bundle/Contents/MacOS/$app_name"
 install -m 644 "$root/Runtime/backend.mjs" "$bundle/Contents/Resources/backend.mjs"
+install -m 644 "$root/Runtime/codex-stream.mjs" "$bundle/Contents/Resources/codex-stream.mjs"
 install -m 644 "$root/Runtime/agents.mjs" "$bundle/Contents/Resources/agents.mjs"
 install -m 644 "$root/Runtime/wecom-entry.mjs" "$bundle/Contents/Resources/wecom-entry.mjs"
 install -m 644 "$root/Assets/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
@@ -31,8 +32,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>机器人渠道管理</string>
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>14</string>
-  <key>CFBundleShortVersionString</key><string>1.8.1</string>
+  <key>CFBundleVersion</key><string>17</string>
+  <key>CFBundleShortVersionString</key><string>1.9.2</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>

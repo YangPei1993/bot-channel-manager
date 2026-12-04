@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { renameSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createCipheriv } from "node:crypto";
 import { EventEmitter, once } from "node:events";
@@ -420,6 +421,12 @@ test("飞书只接收单聊及群聊提及，并引用原消息回复", async ()
   channel.disconnect = async () => {};
   channel.botIdentity = { openId: "bot" };
   channel.send = async (...args) => { sent.push(args); };
+  const cardUpdates = [];
+  channel.stream = async (chat, input, opts) => {
+    assert.equal(chat, "g");
+    assert.deepEqual(opts, { replyTo: "m" });
+    await input.markdown({ setContent: async text => cardUpdates.push(text) });
+  };
   const downloads = [];
   channel.rawClient = { im: { v1: { messageResource: { get: async request => {
     downloads.push(request);
@@ -442,6 +449,13 @@ test("飞书只接收单聊及群聊提及，并引用原消息回复", async ()
   assert.equal(events[0].text, "问答");
   await events[0].reply("你好");
   assert.deepEqual(sent, [["g", { text: "你好" }, { replyTo: "m" }]]);
+  const stream = events[0].streaming();
+  stream.update("生成中");
+  await delay(15);
+  assert.deepEqual(cardUpdates, ["生成中"]);
+  await stream.finish("生成中，已完成");
+  assert.deepEqual(cardUpdates, ["生成中", "生成中，已完成"]);
+  assert.equal(sent.length, 1);
   channel.emit("message", { ...message, messageId: "om_media", chatType: "p2p", rawContentType: "image",
     resources: [{ type: "image", fileKey: "img_v2_demo" }] });
   assert.equal(events[1].text, "");
@@ -456,6 +470,7 @@ test("Slack 先确认事件、过滤普通群聊和自身消息，再在原线�
   const order = [];
   const received = [];
   const replies = [];
+  const streamCalls = [];
   const socket = new EventEmitter();
   const downloads = [];
   socket.start = async () => { socket.emit("connected"); };
@@ -469,6 +484,13 @@ test("Slack 先确认事件、过滤普通群聊和自身消息，再在原线�
       WebClient: class {
         auth = { test: async () => ({ user_id: "UBOT", team_id: "T" }) };
         chat = { postMessage: async message => { replies.push(message); } };
+        chatStream(options) {
+          streamCalls.push(options);
+          return {
+            append: async ({ markdown_text }) => streamCalls.push(markdown_text),
+            stop: async () => streamCalls.push("结束")
+          };
+        }
       }
     },
     async (url, options) => {
@@ -493,6 +515,16 @@ test("Slack 先确认事件、过滤普通群聊和自身消息，再在原线�
   await received[0].reply("answer");
   assert.equal(replies[0].channel, "C123");
   assert.equal(replies[0].thread_ts, "123");
+  const stream = received[0].streaming();
+  stream.update("第一段");
+  await delay(15);
+  assert.equal(streamCalls[1], "第一段");
+  await stream.finish("第一段第二段");
+  assert.deepEqual(streamCalls, [
+    { channel: "C123", thread_ts: "123", buffer_size: 1, recipient_team_id: "T", recipient_user_id: "USER" },
+    "第一段", "第二段", "结束"
+  ]);
+  assert.equal(replies.length, 1);
   send("message", { ...base, text: "", channel: "D123", ts: "456", subtype: "file_share", files: [
     { id: "F1", name: "image.png", url_private: "https://files.slack.com/image.png" },
     { id: "F2", url_private: "https://files.slack.com.example.test/file" },
@@ -525,11 +557,18 @@ test("Telegram 长轮询、群聊匹配以及原消息回复", async () => {
     const data = JSON.parse(options.body);
     requests.push({ method, data });
     if (method === "getMe") return Response.json({ ok: true, result: { id: 1, username: "TestBot" } });
-    if (method === "sendMessage") return Response.json({ ok: true, result: {} });
+    if (method === "sendMessage") return Response.json({ ok: true, result: { message_id: 99 } });
+    if (method === "editMessageText" || method === "sendMessageDraft") return Response.json({ ok: true, result: {} });
     if (method === "getFile") return Response.json({ ok: true, result: { file_path: "photos/image.png" } });
     if (polling++ > 0) {
       await events[0].reply("answer");
       assert.deepEqual((await events[1].attachments[0].load(stop.signal, attachmentLimit)).bytes, demoPNG);
+      for (const event of [events[0], events[2]]) {
+        const stream = event.streaming();
+        stream.update("正在生成");
+        await delay(15);
+        await stream.finish("已完成");
+      }
       stop.abort();
       return Response.json({ ok: true, result: [] });
     }
@@ -539,31 +578,38 @@ test("Telegram 长轮询、群聊匹配以及原消息回复", async () => {
       { update_id: 3, message: { ...message, text: "@TestBot self", from: { id: 1, is_bot: true } } },
       { update_id: 4, message: { ...message, caption: "@TestBot 看图", photo: [
         { file_id: "small" }, { file_id: "large" }
-      ] } }
+      ] } },
+      { update_id: 5, message: { ...message, chat: { id: 32, type: "private" }, text: "私聊" } }
     ] });
   };
   await runTelegram({ credentials: { secret: "123:dummy" } },
     { signal: stop.signal, accept: message => events.push(message), log: assert.fail,
       status: status => statuses.push(status) }, fetchAPI);
   assert.deepEqual(statuses, ["connected"]);
-  assert.equal(events.length, 2);
+  assert.equal(events.length, 3);
   assert.equal(events[0].text, "hello");
   assert.equal(events[1].text, "看图");
-  assert.equal(requests.filter(r => r.method === "getUpdates")[1].data.offset, 5);
+  assert.equal(requests.filter(r => r.method === "getUpdates")[1].data.offset, 6);
   assert.equal(requests.find(r => r.method === "getFile").data.file_id, "large");
   const reply = requests.find(r => r.method === "sendMessage").data;
   assert.equal(reply.chat_id, -45);
   assert.equal(reply.reply_parameters.message_id, 19);
+  assert.deepEqual(requests.find(r => r.method === "editMessageText").data,
+    { chat_id: -45, message_id: 99, text: "已完成" });
+  assert.deepEqual(requests.find(r => r.method === "sendMessageDraft").data,
+    { chat_id: 32, draft_id: 6, text: "正在生成" });
+  assert.ok(requests.some(r => r.method === "sendMessage" && r.data.chat_id === 32 && r.data.text === "已完成"));
 });
 
-for (const access of ["everyone", "allowlist", "disabled"]) {
-  test("企微使用已安装的通用桥接验证 " + access, { timeout: 7000 }, async () => {
+for (const [access, streaming] of [["everyone", true], ["everyone", false], ["allowlist", true], ["disabled", true]]) {
+  test("企微使用已安装的通用桥接验证 " + access + " 流式 " + streaming, { timeout: 7000 }, async () => {
     const require = createRequire(join(moduleRoot, "resolve.cjs"));
     const { WebSocketServer } = require("ws");
     const dir = await mkdtemp(join(tmpdir(), "wecom-routing-test-"));
     const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     const sockets = new Set();
     const downloadedPaths = [];
+    const previewFrames = [];
     const key = Buffer.alloc(32, 9);
     const report = Buffer.from("姓名,数量\n样例,42");
     function encrypt(bytes) {
@@ -580,6 +626,13 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
     try {
       await once(server, "listening");
       const configuration = join(dir, "channel.json");
+      const workspaceFile = join(dir, "workspace.json");
+      function setStreaming(enabled) {
+        const temporary = workspaceFile + ".tmp";
+        writeFileSync(temporary, JSON.stringify({ channels: [{ id: "TEST", replyStreaming: enabled }] }), { mode: 0o600 });
+        renameSync(temporary, workspaceFile);
+      }
+      setStreaming(false);
       const preload = join(dir, "media-fetch.mjs");
       const downloadLog = join(dir, "downloaded.log");
       const requestLogPath = join(dir, "requests", "history.sqlite");
@@ -596,6 +649,8 @@ globalThis.fetch = async url => {
       await writeFile(configuration, JSON.stringify({
         logLevel: "error",
         disabledReply,
+        streamingReplies: streaming,
+        streamingPreference: { path: workspaceFile, channelID: "test" },
         requestLog: {
           path: requestLogPath, channelId: "fixture", channelName: "企微回环", platform: "wecom", backendName: "自定义 CLI"
         },
@@ -603,28 +658,43 @@ globalThis.fetch = async url => {
           id: "test", botId: "test", secret: "not-a-secret", adapter: "generic",
           allowedUsers: access === "everyone" ? ["*"] : access === "allowlist" ? ["known"] : [],
           wsUrl: "ws://127.0.0.1:" + server.address().port,
-          generic: { command: [process.execPath, "-e", "process.stdout.write(process.argv[1])", "--", "input {prompt}"],
-            promptVia: "arg", instructions: "# 企微专用规则\n保留字面值 $&",
+          generic: { command: [process.execPath, "-e", `
+            import { writeSync } from "node:fs";
+            const streaming = process.env.BOT_CHANNEL_STREAM === "1";
+            const preview = value => writeSync(3, JSON.stringify(value) + "\\n");
+            if (streaming) {
+              preview({ text: "正在查资料", progress: true });
+              setTimeout(() => preview({ text: "input" }), 900);
+            }
+            setTimeout(() => process.stdout.write(process.argv[1]), streaming ? 1050 : 100);
+          `, "--", "input {prompt}"],
+            promptVia: "arg", streamSource: "events", instructions: "# 企微专用规则\n保留字面值 $&",
             context: { directory: dir, scope: "wecom-fixture", expiryHours: 24 } }
         }]
       }), { mode: 0o600 });
       const answer = new Promise((resolve, reject) => {
         timeout = setTimeout(() => reject(new Error("企微模拟连接未返回回复。")), 5000);
         server.on("connection", socket => {
+          let activeRequest = "msg";
           sockets.add(socket);
           socket.on("message", payload => {
             const frame = JSON.parse(payload);
-            const requestID = frame.headers.req_id;
-            socket.send(JSON.stringify({ headers: { req_id: requestID }, errcode: 0 }));
+            const requestID = frame.cmd === "aibot_send_msg" ? activeRequest : frame.headers.req_id;
+            socket.send(JSON.stringify({ headers: { req_id: frame.headers.req_id }, errcode: 0 }));
             if (frame.cmd === "aibot_subscribe") {
               socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "msg" },
                 body: { msgid: "msg", chattype: "single", from: { userid: "unknown" },
                   ...(access === "everyone" ? { msgtype: "text", text: { content: "hello" } } : image) } }));
             }
-            if (frame.body?.stream?.finish) {
-              const reply = frame.body.stream.content;
+            if (frame.body?.stream && !frame.body.stream.finish) {
+              previewFrames.push({ requestID, text: frame.body.stream.content });
+            }
+            if (frame.body?.stream?.finish || frame.cmd === "aibot_send_msg") {
+              const reply = frame.body.stream?.content ?? frame.body.markdown?.content;
               if (requestID === "msg" && access === "everyone" &&
                   reply === "input " + withChannelInstructions("# 企微专用规则\n保留字面值 $&", "hello")) {
+                setStreaming(streaming);
+                activeRequest = "media";
                 socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "media" },
                   body: { msgid: "media", chattype: "group", chatid: "group", from: { userid: "unknown" }, msgtype: "mixed",
                     mixed: { msg_item: [{ msgtype: "text", text: { content: "@Test Bot 看附件" } }, image] },
@@ -641,6 +711,8 @@ globalThis.fetch = async url => {
                   reject(error);
                   return;
                 }
+                setStreaming(false);
+                activeRequest = "pure";
                 socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "pure" },
                   body: { msgid: "pure", chattype: "group", chatid: "group", from: { userid: "unknown" }, ...image } }));
               } else if (requestID === "pure") {
@@ -652,12 +724,12 @@ globalThis.fetch = async url => {
                   reject(error);
                   return;
                 }
+                activeRequest = "reset";
                 socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "reset" },
                   body: { msgid: "reset", chattype: "group", chatid: "group",
                     from: { userid: "unknown" }, msgtype: "text", text: { content: "@Test Bot /new" } } }));
               } else resolve(reply);
             }
-            if (frame.cmd === "aibot_send_msg") resolve(frame.body?.markdown?.content);
           });
         });
       });
@@ -668,10 +740,18 @@ globalThis.fetch = async url => {
       const result = await answer;
       if (access === "everyone") {
         assert.equal(result, resetReply);
+        for (const requestID of ["msg", "media", "pure", "reset"]) {
+          assert.equal(previewFrames.find(frame => frame.requestID === requestID)?.text, " ");
+        }
+        assert.deepEqual(previewFrames.filter(frame => frame.text.trim()), streaming ? [
+          { requestID: "media", text: "**处理进度**\n\n正在查资料" },
+          { requestID: "media", text: "input" }
+        ] : []);
         assert.equal(await readFile(downloadLog, "utf8"), [image.image.url, file.file.url, image.image.url, ""].join("\n"));
         assert.deepEqual(await readFile(join(downloadedPaths[0], "1-attachment.png")), demoPNG);
         assert.deepEqual(await readFile(join(downloadedPaths[1], "2-报表.csv")), report);
       } else {
+        assert.equal(previewFrames.length, 0);
         if (access === "disabled") assert.equal(result, disabledReply);
         else assert.match(result, /没有使用这个 bot 的权限/);
         await assert.rejects(stat(downloadLog), { code: "ENOENT" });

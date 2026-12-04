@@ -22,7 +22,7 @@ final class WorkspaceStore {
     @ObservationIgnored private var logLineRemainders: [UUID: String] = [:]
     @ObservationIgnored private var canSave = true
     @ObservationIgnored private(set) var isExiting = false
-    @ObservationIgnored private let workspaceFile = BridgeRuntime.directory.appending(path: "workspace.json")
+    @ObservationIgnored private let workspaceFile = BridgeRuntime.workspaceFile
     @ObservationIgnored private let runningDirectory = BridgeRuntime.directory.appending(path: "channels")
 
     init() {
@@ -49,13 +49,29 @@ final class WorkspaceStore {
         }
     }
 
-    private func saveWorkspace() throws {
+    func setStreaming(_ enabled: Bool, for id: UUID) {
+        guard let index = workspace.channels.firstIndex(where: { $0.id == id }) else { return }
+        do {
+            var saved = try JSONDecoder().decode(Workspace.self, from: Data(contentsOf: workspaceFile))
+            guard let savedIndex = saved.channels.firstIndex(where: { $0.id == id }) else {
+                throw WorkspaceError.message("请先保存渠道配置。")
+            }
+            saved.channels[savedIndex].streamsReplies = enabled
+            try saveWorkspace(saved)
+            workspace.channels[index].streamsReplies = enabled
+            notice = enabled ? "流式回复已开启，下一条消息生效。" : "流式回复已关闭，下一条消息生效。"
+        } catch {
+            notice = "保存流式回复设置失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func saveWorkspace(_ persisted: Workspace? = nil) throws {
         guard canSave else {
             throw WorkspaceError.message("无法写入已有配置，请检查工作区文件。")
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try BridgeRuntime.savePrivate(encoder.encode(workspace), to: workspaceFile)
+        try BridgeRuntime.savePrivate(encoder.encode(persisted ?? workspace), to: workspaceFile)
     }
 
     func addBot(_ kind: BackendKind = .custom) -> UUID {

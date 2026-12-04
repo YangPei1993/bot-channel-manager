@@ -6,13 +6,17 @@ import { attachmentEnvKey } from "./channels/attachments.mjs";
 import { sessionStore } from "./channels/conversations.mjs";
 import { prepareSessionPrompt } from "./channels/instructions.mjs";
 import { replyFromAgent } from "./agents.mjs";
+import { jsonLines, outputPreview, streamFlag } from "./channels/streaming.mjs";
+import { streamCodex } from "./codex-stream.mjs";
 
 const [kind, cli, target, targetType] = process.argv.slice(2);
 const store = sessionStore([kind, cli, target, targetType, process.cwd()]);
 const channelInstructions = process.env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
 delete process.env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
+const preview = outputPreview();
+delete process.env[streamFlag];
 
-function run(file, args, input) {
+function run(file, args, input, onEvent, onProgress) {
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { stdio: ["pipe", "pipe", "pipe"], shell: false });
     let text = "";
@@ -22,6 +26,8 @@ function run(file, args, input) {
     process.once("SIGINT", stop);
     child.stdout.setEncoding("utf8").on("data", chunk => { text += chunk; });
     child.stderr.setEncoding("utf8").on("data", chunk => { errors = (errors + chunk).slice(-16_000); });
+    if (onEvent) jsonLines(child.stdout, onEvent);
+    if (onProgress) jsonLines(child.stderr, onProgress);
     child.stdin.on("error", () => {});
     child.on("error", reject);
     child.on("close", code => {
@@ -39,8 +45,50 @@ async function openMausTurn(text, thread) {
   else if (targetType === "name") args.push(target);
   else args.push(targetType === "room" ? "--channel" : "--bot", target);
   args.push("--on-input", "exit", "--timeout", "12m", "-");
-  const { code, text: output } = await run(process.execPath, args, text);
-  return { code, response: JSON.parse(output) };
+  let watch;
+  try {
+    const { code, text: output } = await run(process.execPath, args, text, undefined, preview && (event => {
+      if (!watch && event?.event === "started" && !event.queued &&
+          /^[a-zA-Z0-9_-]{8,128}$/u.test(event.threadId ?? "") && (!thread || event.threadId === thread)) {
+        watch = watchOpenMausReply(event.threadId, event.since);
+      }
+    }));
+    return { code, response: JSON.parse(output) };
+  } finally {
+    watch?.();
+  }
+}
+
+function watchOpenMausReply(threadID, since) {
+  const child = spawn(process.execPath, [cli, "events", "--thread", threadID, "--kind", "runtime"], {
+    stdio: ["ignore", "pipe", "ignore"], shell: false
+  });
+  let text = "";
+  let turnID;
+  const seen = new Set();
+  const lines = jsonLines(child.stdout, frame => {
+    const event = frame?.event;
+    if (frame?.kind !== "runtime" || event?.threadId !== threadID || !event.turnId ||
+        (turnID && event.turnId !== turnID) || event.type !== "content.delta" ||
+        event.streamKind !== "assistant_text" || typeof event.delta !== "string" || seen.has(event.eventId)) return;
+    const created = typeof event.createdAt === "string" ? Date.parse(event.createdAt) : event.createdAt;
+    if (Number.isFinite(created) && created < since) return;
+    turnID = event.turnId;
+    if (event.eventId && seen.size < 20_000) seen.add(event.eventId);
+    if (text.length >= 24_000) return;
+    text += event.delta;
+    preview(text);
+  });
+  const stop = () => child.kill("SIGTERM");
+  child.on("error", () => {});
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  return () => {
+    process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGINT", stop);
+    lines.close();
+    stop();
+  };
 }
 
 async function replyFromOpenMausBot(text) {
@@ -75,14 +123,19 @@ function startedThread(events) {
 }
 
 async function replyFromCodex(text) {
+  const attachments = JSON.parse(process.env[attachmentEnvKey] ?? "[]");
+  const images = attachments.filter(file => file.kind === "image").map(file => file.path);
+  if (preview) {
+    const streamed = await streamCodex({ cli, model: target, text, images, store, instructions: channelInstructions, preview });
+    if (streamed) return streamed;
+  }
   const directory = await mkdtemp(join(tmpdir(), "wecom-codex-"));
   try {
     const lastMessage = join(directory, "reply.txt");
     const args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json",
       "--output-last-message", lastMessage];
     if (target) args.push("--model", target);
-    const attachments = JSON.parse(process.env[attachmentEnvKey] ?? "[]");
-    const imageArgs = attachments.filter(file => file.kind === "image").map(file => "--image=" + file.path);
+    const imageArgs = images.map(path => "--image=" + path);
     const session = await store.get();
     let turn = prepareSessionPrompt(channelInstructions, text, session?.instructionsRevision);
     const imageOptions = imageArgs.length ? [...imageArgs, "--"] : [];
@@ -109,7 +162,7 @@ try {
   let reply;
   if (kind === "openmausbot") reply = await replyFromOpenMausBot(input);
   else if (kind === "codex") reply = await replyFromCodex(input);
-  else reply = await replyFromAgent(kind, cli, target, input, store, run, channelInstructions);
+  else reply = await replyFromAgent(kind, cli, target, input, store, run, channelInstructions, preview);
   process.stdout.write(reply + "\n");
 } catch (error) {
   const message = error instanceof SyntaxError ? "AI 返回的内容无法解析。" : error.message;

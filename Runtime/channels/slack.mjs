@@ -1,5 +1,6 @@
 import { downloadAttachment } from "./attachments.mjs";
 import { splitText } from "./router.mjs";
+import { streamingReply } from "./streaming.mjs";
 
 export async function connectSlack(config, context, sdk, fetcher = fetch) {
   const { accept, signal, log, status } = context;
@@ -58,6 +59,14 @@ export async function connectSlack(config, context, sdk, fetcher = fetch) {
       const attachments = slackAttachments(event.files);
 
       const thread = event.thread_ts ?? (privateChat ? null : event.ts);
+      const reply = async (answer, replyThread = thread) => {
+        for (const chunk of splitText(answer)) {
+          await web.chat.postMessage({
+            channel: event.channel, thread_ts: replyThread ?? undefined, text: chunk,
+            mrkdwn: false, unfurl_links: false, unfurl_media: false
+          });
+        }
+      };
       accept({
         key: workspace + ":" + event.channel + ":" + event.ts,
         conversation: JSON.stringify([event.channel, thread]),
@@ -66,17 +75,40 @@ export async function connectSlack(config, context, sdk, fetcher = fetch) {
         text: content.replaceAll(marker, "").trim(),
         receivedText: content,
         attachments,
-        reply: async answer => {
-          for (const chunk of splitText(answer)) {
-            await web.chat.postMessage({
-              channel: event.channel,
-              thread_ts: thread ?? undefined,
-              text: chunk,
-              mrkdwn: false,
-              unfurl_links: false,
-              unfurl_media: false
+        reply,
+        streaming: typeof web.chatStream !== "function" ? undefined : () => {
+          let stream;
+          let sent = "";
+          const limit = 12_000;
+          async function append(full) {
+            if (!full.startsWith(sent)) return;
+            const delta = full.slice(sent.length);
+            if (!delta) return;
+            stream ??= web.chatStream({
+              channel: event.channel, thread_ts: thread ?? event.ts, buffer_size: 1,
+              ...(privateChat ? {} : { recipient_team_id: event.user_team ?? workspace, recipient_user_id: event.user })
             });
+            await stream.append({ markdown_text: delta });
+            sent = full;
           }
+          const updates = streamingReply(text => append(splitText(text, limit)[0]), async answer => {
+            if (!stream) return reply(answer);
+            const [first, ...remaining] = splitText(answer, limit);
+            try {
+              if (first.startsWith(sent)) {
+                await append(first);
+                await stream.stop();
+              } else {
+                await stream.stop();
+                if (!stream.ts) throw new Error("Slack 未返回流式消息编号。");
+                await web.chat.update({ channel: event.channel, ts: stream.ts, text: first, mrkdwn: false });
+              }
+            } catch {
+              return reply(answer, thread ?? event.ts);
+            }
+            if (remaining.length) await reply(remaining.join(""), thread ?? event.ts);
+          }, 1200);
+          return { ...updates, cancel() { updates.cancel(); if (stream) void stream.stop().catch(() => {}); } };
         }
       });
     };

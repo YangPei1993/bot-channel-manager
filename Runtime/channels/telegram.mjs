@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { downloadAttachment } from "./attachments.mjs";
 import { splitText } from "./router.mjs";
+import { streamingReply } from "./streaming.mjs";
 
 class TelegramError extends Error {
   constructor(code, retryAfter) {
@@ -87,6 +88,15 @@ export async function runTelegram(config, context, fetchAPI = fetch) {
         const addressed = reset || content.search(mention) !== -1 || message.reply_to_message?.from?.id === bot.id;
         if (!privateChat && !addressed) continue;
         const text = reset ? "/new" : content.replaceAll(mention, value => value.startsWith("@") ? "" : value[0]).trim();
+        const chat = {
+          chat_id: message.chat.id,
+          message_thread_id: message.is_topic_message ? message.message_thread_id : undefined
+        };
+        const send = text => api("sendMessage", { ...chat, text,
+          reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
+        const reply = async answer => {
+          for (const chunk of splitText(answer)) await send(chunk);
+        };
         accept({
           key: String(update.update_id),
           conversation: JSON.stringify([message.chat.id, message.is_topic_message ? message.message_thread_id : null]),
@@ -95,15 +105,30 @@ export async function runTelegram(config, context, fetchAPI = fetch) {
           text,
           receivedText: content,
           attachments,
-          reply: async answer => {
-            for (const chunk of splitText(answer)) {
-              await api("sendMessage", {
-                chat_id: message.chat.id,
-                message_thread_id: message.is_topic_message ? message.message_thread_id : undefined,
-                text: chunk,
-                reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true }
-              });
+          reply,
+          streaming: () => {
+            const draftID = (update.update_id % 2147483646) + 1;
+            let publishedID;
+            let publishedText;
+            async function publishPreview(text) {
+              const first = splitText(text)[0];
+              if (first === publishedText) return;
+              if (privateChat) {
+                await api("sendMessageDraft", { ...chat, draft_id: draftID, text: first });
+              } else if (publishedID) {
+                await api("editMessageText", { chat_id: chat.chat_id, message_id: publishedID, text: first });
+              } else {
+                publishedID = (await send(first))?.message_id;
+                if (!publishedID) throw new Error("Telegram 未返回预览消息编号。");
+              }
+              publishedText = first;
             }
+            return streamingReply(publishPreview, async answer => {
+              if (!publishedID) return reply(answer);
+              const [first, ...remaining] = splitText(answer);
+              try { await publishPreview(first); } catch { return reply(answer); }
+              for (const chunk of remaining) await send(chunk);
+            }, 1400);
           }
         });
       }

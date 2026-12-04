@@ -31,6 +31,7 @@ struct ChannelEditor: View {
                     accessPolicyCard
                     promptCard
                     sessionCard
+                    replyStreamingCard
                     requestRecordingCard
                     runtimeLogCard
                 }
@@ -663,6 +664,25 @@ struct ChannelEditor: View {
                 .frame(maxWidth: 220)
             }
         }
+    }
+
+    private var replyStreamingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("流式回复", isOn: Binding(
+                get: { channel.streamsReplies },
+                set: { store.setStreaming($0, for: channel.id) }
+            ))
+                .toggleStyle(.switch)
+                .font(.system(size: 13, weight: .semibold))
+            Text(channel.platform == .wecom
+                 ? "企微处理消息时会显示等待动画。开关自动保存，下一条消息生效。"
+                 : "开关自动保存，下一条消息生效。后端只提供最终结果时，完成后一次发送。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var requestRecordingCard: some View {

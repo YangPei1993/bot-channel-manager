@@ -135,12 +135,13 @@ struct ChannelConfiguration: Codable, Identifiable {
     var sessionExpiryHours: Double?
     var promptMarkdown: String?
     private var requestRecording: Bool?
+    private var replyStreaming: Bool?
     private var platformValue: ChannelPlatform?
     private var accessValue: ChannelAccess?
 
     private enum CodingKeys: String, CodingKey {
         case id, name, profileID, botID, secret, appToken, allowedUsers, disabledReply, sessionExpiryHours
-        case promptMarkdown, requestRecording
+        case promptMarkdown, requestRecording, replyStreaming
         case platformValue = "platform"
         case accessValue = "access"
     }
@@ -176,6 +177,11 @@ struct ChannelConfiguration: Codable, Identifiable {
     var recordsRequests: Bool {
         get { requestRecording ?? true }
         set { requestRecording = newValue }
+    }
+
+    var streamsReplies: Bool {
+        get { replyStreaming ?? false }
+        set { replyStreaming = newValue }
     }
 
     var hasCredential: Bool {

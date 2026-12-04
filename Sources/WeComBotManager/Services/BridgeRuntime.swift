@@ -5,6 +5,7 @@ import CryptoKit
 struct BridgeRuntime {
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static let directory = home.appending(path: "Library/Application Support/WeComBotManager", directoryHint: .isDirectory)
+    static let workspaceFile = directory.appending(path: "workspace.json")
     static let requestLog = directory.appending(path: "requests/history.sqlite")
     static let runtime = directory.appending(path: "runtime/node_modules", directoryHint: .isDirectory)
     static let node: URL = {
@@ -114,6 +115,7 @@ struct BridgeRuntime {
         let instructions = channel.promptMarkdownText.trimmed
         let generic: [String: Any] = [
             "command": command, "promptVia": input.rawValue, "timeoutMs": 810_000,
+            "streamSource": profile.kind == .custom ? "stdout" : "events",
             "instructions": profile.kind == .custom ? instructions : "",
             "context": ["scope": contextScope, "directory": directory.appending(path: "sessions").path,
                         "expiryHours": channel.expiryHours,
@@ -143,6 +145,8 @@ struct BridgeRuntime {
                 "generic": generic
             ]]]
         }
+        settings["streamingReplies"] = channel.streamsReplies
+        settings["streamingPreference"] = ["path": workspaceFile.path, "channelID": channel.id.uuidString.lowercased()]
         if channel.recordsRequests {
             settings["requestLog"] = [
                 "path": requestLog.path, "channelId": channel.id.uuidString.lowercased(),

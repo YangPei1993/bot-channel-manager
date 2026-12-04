@@ -6,14 +6,15 @@ import { configureWecomRequestLog } from "./channels/request-log.mjs";
 
 const [entry, access, ...args] = process.argv.slice(2);
 
-function patchBridge(url, edits) {
+function patchBridge(url, edits, preference, streamSource) {
   const imports = [
     ["sequenceConversation as bridgeSequence, resetReply as bridgeResetReply", "conversations"],
     ["wecomCommandPrompt", "wecom-commands"],
     ["withChannelInstructions", "instructions"],
     ["prepareAttachmentTurn", "attachments"],
     ["wecomAttachments", "wecom-media"],
-    ["wecomRequestLog, backendFailure", "request-log"]
+    ["wecomRequestLog, backendFailure", "request-log"],
+    ["observePreview, streamFlag, streamingEnabled", "streaming"]
   ].map(([names, module]) => "import { " + names + " } from " +
     JSON.stringify(new URL("./channels/" + module + ".mjs", import.meta.url).href) + ";\n").join("");
   registerHooks({
@@ -29,7 +30,9 @@ function patchBridge(url, edits) {
       }
       return {
         ...loaded,
-        source: source.replace(/^(?:#![^\n]*\n)?/, header => header + imports)
+        source: source.replace(/^(?:#![^\n]*\n)?/, header => header + imports
+          + "const streamingSettings = " + JSON.stringify(preference) + ";\n"
+          + "const channelStreamSource = " + JSON.stringify(streamSource) + ";\n")
       };
     }
   });
@@ -45,7 +48,11 @@ const conversationEdits = [
   [/if \(msg\.replyContext\.chattype === "group"\) \{/g,
     'if (msg.replyContext.chattype === "group" && prompt.trim()) {'],
   [/prompt,\s*sessionId: msg\.replyContext\.chatid,/g,
-    "prompt, audit: msg.audit, attachments: msg.attachments, rawPrompt: wecomCommandPrompt(msg.prompt, msg.replyContext.chattype), sessionId: msg.replyContext.chatid,"],
+    "prompt, audit: msg.audit, attachments: msg.attachments, "
+      + 'streamPreview: streamingEnabled(streamingSettings) ? (text, progress) => { '
+      + 'const display = progress ? "**处理进度**\\n\\n" + text : text; '
+      + "if (Buffer.byteLength(display) <= 20480) void orchestrator.pushChunk(display); } : undefined, "
+      + "rawPrompt: wecomCommandPrompt(msg.prompt, msg.replyContext.chattype), sessionId: msg.replyContext.chatid,"],
   [/const args = this\.opts\.promptVia === "arg" \? this\.opts\.command\.map\([^\n]+\) : this\.opts\.command;/g,
     ""],
   [/this\.run\(args, msg\.workDir \?\? this\.opts\.workDir, msg\.prompt\)/g,
@@ -59,16 +66,24 @@ const conversationEdits = [
       + "const prompt = withChannelInstructions(this.opts.instructions, turn.prompt); "
       + 'const args = this.opts.promptVia === "arg" ? this.opts.command.map(arg => arg.replaceAll("{prompt}", () => prompt)) : this.opts.command; '
       + "msg.audit?.start(); "
-      + "const result = await this.run(args, msg.workDir ?? this.opts.workDir, prompt, turn.env); "
+      + "const result = await this.run(args, msg.workDir ?? this.opts.workDir, prompt, turn.env, msg.streamPreview); "
       + 'msg.audit?.finish(result.code === 0 && result.stdout.trim() ? "success" : "failed"); '
       + 'if (result.code === 0 && turn.footer) result.stdout = result.stdout.trimEnd() + turn.footer; return result; })'],
-  [/run\(args, cwd, stdinText\) \{\s*return new Promise\(\(resolve, reject\) => \{\s*const child = spawn2\(args\[0\], args\.slice\(1\), \{\s*cwd,\s*env: \{ \.\.\.process\.env,/g,
-    "run(args, cwd, stdinText, environment) { return new Promise((resolve, reject) => { "
-      + "const child = spawn2(args[0], args.slice(1), { cwd, env: { ...environment,"],
+  [/run\(args, cwd, stdinText\) \{\s*return new Promise\(\(resolve, reject\) => \{\s*const child = spawn2\(args\[0\], args\.slice\(1\), \{\s*cwd,\s*env: \{ \.\.\.process\.env, NO_COLOR: "1", TERM: "dumb" \},\s*shell: false\s*\}\);/g,
+    "run(args, cwd, stdinText, environment, update) { return new Promise((resolve, reject) => { "
+      + 'const events = update && channelStreamSource === "events"; '
+      + "const child = spawn2(args[0], args.slice(1), { cwd, shell: false, "
+      + 'env: { ...environment, [streamFlag]: events ? "1" : "0", NO_COLOR: "1", TERM: "dumb" }, '
+      + 'stdio: ["pipe", "pipe", "pipe", events ? "pipe" : "ignore"] }); '
+      + "observePreview(child, channelStreamSource, update, true);"],
   [/this\.log\.error\(`Message \$\{msg\.msgid\} failed: \$\{err\.message\}`\);/g,
     "msg.audit?.finish(backendFailure(err)); this.log.error(`Message ${msg.msgid} failed: ${err.message}`);"],
   [/async finish\(content\) \{\s*if \(this\.finished\) return;\s*this\.finished = true;/g,
     "async finish(content) { if (this.finished) return; this.finished = true; this.msg.audit?.prepareReply(content);"],
+  [/const streamSafe = elapsed < STREAM_SAFE_TIMEOUT_MS;/g,
+    "const streamSafe = elapsed < STREAM_SAFE_TIMEOUT_MS && Buffer.byteLength(content) <= 20480;"],
+  [/this\.lastSentContent = fullText;/g,
+    'if (!this.lastSentContent) this.log.info("已发送首段流式内容。"); this.lastSentContent = fullText;'],
   [/this\.log\.info\(`Stream reply finished /g,
     'this.msg.audit?.deliver("submitted"); this.log.info(`Stream reply finished '],
   [/this\.log\.info\(`Async reply sent /g,
@@ -89,8 +104,9 @@ try {
       + "msg.audit = wecomRequestLog?.begin({ user: userid, conversation: msg.replyContext.chatid, "
       + "text: msg.prompt, attachments: msg.attachments }, allowed); "
       + "if (!allowed) { msg.audit?.finish(" + JSON.stringify(deniedStatus) + ");"]];
+  let config;
   if (args[0] === "start" || access === "disabled") {
-    const config = JSON.parse(await readFile(args.at(-1), "utf8"));
+    config = JSON.parse(await readFile(args.at(-1), "utf8"));
     if (args[0] === "start") {
       const bot = config.bots?.[0];
       configureWecomRequestLog(config.requestLog, [bot?.botId, bot?.secret]);
@@ -100,7 +116,8 @@ try {
         "await orchestrator.finish(" + JSON.stringify(pausedReply(config.disabledReply)) + ");"]);
     }
   }
-  patchBridge(url, edits);
+  patchBridge(url, edits, { streamingReplies: config?.streamingReplies, streamingPreference: config?.streamingPreference },
+    config?.bots?.[0]?.generic?.streamSource === "events" ? "events" : "stdout");
   await import(url);
 } catch {
   console.error("配置错误：无法启动企微桥接，请核对已安装的桥接版本。");

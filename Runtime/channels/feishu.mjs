@@ -1,6 +1,42 @@
 import { addAbortSignal } from "node:stream";
 import { readAttachment, responseFilename } from "./attachments.mjs";
 import { splitText } from "./router.mjs";
+import { streamingReply } from "./streaming.mjs";
+
+function cardReply(channel, message, reply) {
+  let pending;
+  let complete = false;
+  let wake;
+  let card;
+  const input = {
+    markdown: async controller => {
+      while (!complete || pending != null) {
+        if (pending == null) await new Promise(resolve => { wake = resolve; });
+        const text = pending;
+        pending = undefined;
+        if (text != null) await controller.setContent(text);
+      }
+    }
+  };
+
+  function publish(text) {
+    pending = text;
+    wake?.();
+    wake = undefined;
+  }
+
+  const stream = streamingReply(text => {
+    publish(text);
+    card ??= channel.stream(message.chatId, input, { replyTo: message.messageId })
+      .then(() => true, () => false);
+  }, async answer => {
+    if (!card) return reply(answer);
+    complete = true;
+    publish(answer);
+    if (!await card) await reply(answer);
+  });
+  return { ...stream, cancel() { stream.cancel(); complete = true; wake?.(); } };
+}
 
 function feishuAttachments(channel, message) {
   return (message.resources ?? []).filter(resource => ["image", "file"].includes(resource.type) &&
@@ -46,6 +82,11 @@ export async function connectFeishu(config, context, sdk) {
         message.senderId === channel.botIdentity?.openId) return;
     const privateChat = message.chatType === "p2p";
     if (!privateChat && (message.chatType !== "group" || !message.mentionedBot)) return;
+    const reply = async answer => {
+      for (const chunk of splitText(answer)) {
+        await channel.send(message.chatId, { text: chunk }, { replyTo: message.messageId });
+      }
+    };
     accept({
       key: message.messageId,
       conversation: JSON.stringify([message.chatId, message.threadId ?? null]),
@@ -53,11 +94,8 @@ export async function connectFeishu(config, context, sdk) {
       private: privateChat,
       text: ["image", "file"].includes(message.rawContentType) ? "" : message.content,
       attachments: feishuAttachments(channel, message),
-      reply: async answer => {
-        for (const chunk of splitText(answer)) {
-          await channel.send(message.chatId, { text: chunk }, { replyTo: message.messageId });
-        }
-      }
+      reply,
+      streaming: typeof channel.stream === "function" ? () => cardReply(channel, message, reply) : undefined
     });
   });
 
