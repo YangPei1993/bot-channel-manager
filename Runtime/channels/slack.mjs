@@ -64,6 +64,7 @@ export async function connectSlack(config, context, sdk, fetcher = fetch) {
         user: event.user,
         private: privateChat,
         text: content.replaceAll(marker, "").trim(),
+        receivedText: content,
         attachments,
         reply: async answer => {
           for (const chunk of splitText(answer)) {

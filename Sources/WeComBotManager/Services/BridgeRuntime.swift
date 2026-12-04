@@ -5,6 +5,7 @@ import CryptoKit
 struct BridgeRuntime {
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static let directory = home.appending(path: "Library/Application Support/WeComBotManager", directoryHint: .isDirectory)
+    static let requestLog = directory.appending(path: "requests/history.sqlite")
     static let runtime = directory.appending(path: "runtime/node_modules", directoryHint: .isDirectory)
     static let node: URL = {
         let storedPath = (try? String(contentsOf: directory.appending(path: "node-path"), encoding: .utf8))?.trimmed
@@ -118,8 +119,9 @@ struct BridgeRuntime {
                         "expiryHours": channel.expiryHours,
                         "instructions": profile.kind == .custom ? "" : instructions]
         ]
+        var settings: [String: Any]
         if channel.platform != .wecom {
-            return [
+            settings = [
                 "platform": channel.platform.rawValue,
                 "credentials": ["id": channel.botID.trimmed, "secret": channel.secret.trimmed,
                                 "appToken": (channel.appToken ?? "").trimmed],
@@ -130,16 +132,25 @@ struct BridgeRuntime {
                 "generic": generic,
                 "moduleRoot": runtime.path
             ]
+        } else {
+            settings = ["logLevel": "info", "disabledReply": channel.disabledReplyDraft.trimmed, "bots": [[
+                "id": channel.id.uuidString.lowercased(),
+                "botId": channel.botID.trimmed,
+                "secret": channel.secret.trimmed,
+                "allowedUsers": channel.allowedUsersForWeCom,
+                "workDir": work,
+                "adapter": "generic",
+                "generic": generic
+            ]]]
         }
-        return ["logLevel": "info", "disabledReply": channel.disabledReplyDraft.trimmed, "bots": [[
-            "id": channel.id.uuidString.lowercased(),
-            "botId": channel.botID.trimmed,
-            "secret": channel.secret.trimmed,
-            "allowedUsers": channel.allowedUsersForWeCom,
-            "workDir": work,
-            "adapter": "generic",
-            "generic": generic
-        ]]]
+        if channel.recordsRequests {
+            settings["requestLog"] = [
+                "path": requestLog.path, "channelId": channel.id.uuidString.lowercased(),
+                "channelName": channel.name, "platform": channel.platform.rawValue,
+                "backendName": profile.name.trimmed.isEmpty ? profile.kind.title : profile.name
+            ]
+        }
+        return settings
     }
 
     static func executablePath(_ value: String) throws -> String {

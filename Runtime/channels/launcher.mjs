@@ -6,6 +6,7 @@ import { connectFeishu } from "./feishu.mjs";
 import { createRouter } from "./router.mjs";
 import { connectSlack } from "./slack.mjs";
 import { runTelegram } from "./telegram.mjs";
+import { openRequestLog } from "./request-log.mjs";
 
 const libraries = {
   telegram: [],
@@ -66,7 +67,9 @@ async function main() {
   const signal = stop.signal;
   const log = message => console.log(message);
   const status = state => { if (!signal.aborted) log("status=" + state); };
-  const context = { signal, log, status, accept: createRouter(config, signal, log) };
+  const { id, secret, appToken } = config.credentials;
+  const requestLog = openRequestLog(config.requestLog, [id, secret, appToken], log);
+  const context = { signal, log, status, accept: createRouter(config, signal, log, undefined, requestLog) };
 
   try {
     if (config.platform === "telegram") {

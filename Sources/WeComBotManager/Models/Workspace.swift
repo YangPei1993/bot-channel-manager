@@ -134,12 +134,13 @@ struct ChannelConfiguration: Codable, Identifiable {
     var disabledReply: String?
     var sessionExpiryHours: Double?
     var promptMarkdown: String?
+    private var requestRecording: Bool?
     private var platformValue: ChannelPlatform?
     private var accessValue: ChannelAccess?
 
     private enum CodingKeys: String, CodingKey {
         case id, name, profileID, botID, secret, appToken, allowedUsers, disabledReply, sessionExpiryHours
-        case promptMarkdown
+        case promptMarkdown, requestRecording
         case platformValue = "platform"
         case accessValue = "access"
     }
@@ -170,6 +171,11 @@ struct ChannelConfiguration: Codable, Identifiable {
     var promptMarkdownText: String {
         get { promptMarkdown ?? "" }
         set { promptMarkdown = newValue.isEmpty ? nil : newValue }
+    }
+
+    var recordsRequests: Bool {
+        get { requestRecording ?? true }
+        set { requestRecording = newValue }
     }
 
     var hasCredential: Bool {

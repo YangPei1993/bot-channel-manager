@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import testFramework from "node:test";
@@ -19,6 +20,7 @@ import { connectFeishu } from "../Runtime/channels/feishu.mjs";
 import { createRouter, runCommand, splitText } from "../Runtime/channels/router.mjs";
 import { connectSlack } from "../Runtime/channels/slack.mjs";
 import { runTelegram } from "../Runtime/channels/telegram.mjs";
+import { openRequestLog } from "../Runtime/channels/request-log.mjs";
 
 const { test } = testFramework;
 const moduleRoot = process.env.BOT_CHANNEL_MODULE_ROOT
@@ -145,6 +147,76 @@ test("纯附件也先判断权限，已授权文件按本机路径传给自定�
     assert.equal((await stat(dirname(file.path))).mode & 0o777, 0o700);
   } finally {
     await rm(dirname(file.path), { recursive: true, force: true });
+  }
+});
+
+test("请求记录保存收发内容并区分后端、平台发送和会话重置", { timeout: 5000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "bot-request-log-"));
+  const path = join(directory, "history.sqlite");
+  const settings = { path, channelId: "fixture", channelName: "演示渠道", platform: "telegram", backendName: "Codex" };
+  let writer = openRequestLog(settings, ["dummy-credential"], assert.fail);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const stop = new AbortController();
+    const config = {
+      workDir: directory, access: "allowlist", allowedUsers: ["permitted"],
+      generic: {
+        command: [process.execPath, "-e", `
+          let text = "";
+          process.stdin.setEncoding("utf8");
+          for await (const chunk of process.stdin) text += chunk;
+          if (text === "执行失败") process.exit(8);
+          if (text === "执行超时") await new Promise(resolve => setTimeout(resolve, 15_000));
+          process.stdout.write("答复 " + text);
+        `],
+        promptVia: "stdin", timeoutMs: 600, context: { directory, scope: "fixture", expiryHours: 24 }
+      }
+    };
+    const accept = createRouter(config, stop.signal, () => {}, undefined, writer);
+    function send(key, text, { user = "permitted", fails = false, attachments } = {}) {
+      return new Promise(resolve => accept({ key, user, text, conversation: "chat", private: true, attachments,
+        reply: async answer => {
+          resolve(answer);
+          if (fails) throw new Error("模拟平台拒绝发送");
+        }
+      }));
+    }
+    await send("one", "消息 dummy-credential");
+    await send("two", "发送失败", { fails: true });
+    await send("three", "执行失败");
+    await send("four", "执行超时");
+    await send("five", "/new");
+    await send("six", "新会话");
+    await send("seven", "白名单外消息", { user: "unknown" });
+    await send("eight", "", { attachments: [{ name: "文档", load: async () => { throw new Error("模拟过期"); } }] });
+    await delay(1);
+
+    const rows = db.prepare("SELECT * FROM requests ORDER BY rowid").all();
+    assert.deepEqual(rows.map(row => [row.backend_status, row.delivery_status]), [
+      ["success", "sent"], ["success", "failed"], ["failed", "sent"], ["timeout", "sent"],
+      ["reset", "sent"], ["success", "sent"], ["blocked", "sent"], ["attachment_failed", "sent"]
+    ]);
+    assert.equal(rows[0].input, "消息 [已隐藏]");
+    assert.equal(rows[0].reply, "答复 消息 [已隐藏]");
+    assert.equal(rows[0].user_id, "permitted");
+    assert.equal(rows[0].chat_id, "chat");
+    assert.equal(rows[0].session_id, rows[1].session_id);
+    assert.notEqual(rows[0].session_id, rows[4].session_id);
+    assert.equal(rows[4].session_id, rows[5].session_id);
+    assert.equal(rows[6].input, null);
+    assert.equal(rows[7].attachments, '["文档"]');
+    assert.ok(rows[0].backend_duration_ms > 0);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+
+    writer.begin({ user: "permitted", conversation: "chat", text: "关闭渠道前收到" });
+    writer.close();
+    writer = openRequestLog(settings, [], assert.fail);
+    assert.equal(db.prepare("SELECT backend_status FROM requests WHERE input = ?").get("关闭渠道前收到").backend_status,
+      "interrupted");
+  } finally {
+    writer?.close();
+    db.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
@@ -510,6 +582,7 @@ for (const access of ["everyone", "allowlist", "disabled"]) {
       const configuration = join(dir, "channel.json");
       const preload = join(dir, "media-fetch.mjs");
       const downloadLog = join(dir, "downloaded.log");
+      const requestLogPath = join(dir, "requests", "history.sqlite");
       await writeFile(preload, `import { appendFileSync } from "node:fs";
 globalThis.fetch = async url => {
   appendFileSync(${JSON.stringify(downloadLog)}, url + "\\n");
@@ -523,6 +596,9 @@ globalThis.fetch = async url => {
       await writeFile(configuration, JSON.stringify({
         logLevel: "error",
         disabledReply,
+        requestLog: {
+          path: requestLogPath, channelId: "fixture", channelName: "企微回环", platform: "wecom", backendName: "自定义 CLI"
+        },
         bots: [{
           id: "test", botId: "test", secret: "not-a-secret", adapter: "generic",
           allowedUsers: access === "everyone" ? ["*"] : access === "allowlist" ? ["known"] : [],
@@ -600,11 +676,38 @@ globalThis.fetch = async url => {
         else assert.match(result, /没有使用这个 bot 的权限/);
         await assert.rejects(stat(downloadLog), { code: "ENOENT" });
       }
+      const db = new DatabaseSync(requestLogPath, { readOnly: true });
+      try {
+        const query = db.prepare("SELECT input, reply, backend_status, delivery_status, session_id, attachments FROM requests ORDER BY rowid");
+        let rows = query.all();
+        for (let attempt = 0; rows.some(row => row.delivery_status === "pending") && attempt < 50; attempt++) {
+          await delay(10);
+          rows = query.all();
+        }
+        assert.ok(rows.every(row => row.delivery_status === (access === "everyone" ? "submitted" : "sent")));
+        if (access === "everyone") {
+          assert.deepEqual(rows.map(row => row.backend_status), ["success", "success", "success", "reset"]);
+          assert.equal(rows[1].input, "@Test Bot 看附件");
+          assert.deepEqual(JSON.parse(rows[1].attachments), ["attachment.png", "报表.csv"]);
+          assert.equal(rows[1].session_id, rows[2].session_id);
+          assert.notEqual(rows[2].session_id, rows[3].session_id);
+          assert.equal(rows[3].reply, resetReply);
+        } else {
+          assert.equal(rows.length, 1);
+          assert.equal(rows[0].input, null);
+          assert.equal(rows[0].reply, result);
+          assert.equal(rows[0].backend_status, access === "disabled" ? "paused" : "blocked");
+        }
+      } finally {
+        db.close();
+      }
     } finally {
       clearTimeout(timeout);
+      const exiting = bridge && bridge.exitCode == null && bridge.signalCode == null ? once(bridge, "exit") : undefined;
       bridge?.kill("SIGTERM");
       for (const connection of sockets) connection.terminate();
       server.close();
+      if (exiting) await exiting;
       for (const path of new Set(downloadedPaths)) await rm(path, { recursive: true, force: true });
       await rm(dir, { recursive: true, force: true });
     }

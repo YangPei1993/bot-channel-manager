@@ -93,6 +93,7 @@ export async function runTelegram(config, context, fetchAPI = fetch) {
           user: String(message.from.id),
           private: privateChat,
           text,
+          receivedText: content,
           attachments,
           reply: async answer => {
             for (const chunk of splitText(answer)) {

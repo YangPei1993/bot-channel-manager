@@ -3,6 +3,7 @@ import { prepareAttachmentTurn } from "./attachments.mjs";
 import { resetReply, sequenceConversation } from "./conversations.mjs";
 import { withChannelInstructions } from "./instructions.mjs";
 import { pausedReply } from "./policy.mjs";
+import { backendFailure } from "./request-log.mjs";
 
 export function splitText(text, limit = 3500) {
   const replies = [];
@@ -18,12 +19,22 @@ export function splitText(text, limit = 3500) {
   return replies;
 }
 
-export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now(), attachments = []) {
+export function runCommand(config, prompt, stopSignal, conversation, receivedAt = Date.now(), attachments = [], audit) {
   return sequenceConversation(config.generic.context, conversation, attachments.length ? undefined : prompt, async (env, reset) => {
-    if (reset) return resetReply;
+    audit?.bindSession(env);
+    if (reset) {
+      audit?.finish("reset");
+      return resetReply;
+    }
     const turn = await prepareAttachmentTurn(prompt, attachments, env, stopSignal);
-    if (turn.reply) return turn.reply;
+    if (turn.reply) {
+      audit?.finish("attachment_failed");
+      return turn.reply;
+    }
+    if (turn.files) audit?.attachments(turn.files);
+    audit?.start();
     const answer = await spawnCommand(config, withChannelInstructions(config.generic.instructions, turn.prompt), stopSignal, turn.env);
+    audit?.finish("success");
     return answer + (turn.footer ?? "");
   }, () => receivedAt);
 }
@@ -55,7 +66,7 @@ function spawnCommand(config, prompt, stopSignal, env) {
   });
 }
 
-export function createRouter(config, signal, log, execute = runCommand) {
+export function createRouter(config, signal, log, execute = runCommand, requestLog) {
   const allowed = new Set(config.allowedUsers);
   const processed = new Set();
   const notified = new Set();
@@ -71,9 +82,12 @@ export function createRouter(config, signal, log, execute = runCommand) {
 
   async function reply(message, text) {
     if (signal.aborted) return;
+    message.audit?.prepareReply(text);
     try {
       await message.reply(text);
-    } catch {
+      message.audit?.deliver("sent");
+    } catch (error) {
+      message.audit?.deliver(signal.aborted || error?.name === "AbortError" ? "interrupted" : "failed");
       if (!signal.aborted) log("回复发送失败，请检查机器人发消息的权限与网络。");
     }
   }
@@ -86,8 +100,10 @@ export function createRouter(config, signal, log, execute = runCommand) {
         const message = pending.shift();
         let answer;
         try {
-          answer = await execute(config, message.text ?? "", signal, message.conversation, message.receivedAt, message.attachments);
-        } catch {
+          answer = await execute(config, message.text ?? "", signal, message.conversation,
+            message.receivedAt, message.attachments, message.audit);
+        } catch (error) {
+          message.audit?.finish(signal.aborted ? "interrupted" : backendFailure(error));
           if (signal.aborted) break;
           log("AI 后端执行失败，请检查机器人配置、授权和运行状态。");
           answer = "AI 暂时无法回答，请让管理员检查后端配置。";
@@ -102,21 +118,28 @@ export function createRouter(config, signal, log, execute = runCommand) {
   return function accept(message) {
     if (signal.aborted || (!message.text?.trim() && !message.attachments?.length) ||
         !message.key || !message.user || !remember(processed, message.key)) return;
-    if (config.access === "disabled") {
+    const blocked = config.access === "allowlist" && !allowed.has(message.user);
+    const paused = config.access === "disabled";
+    const receivedAt = Date.now();
+    message = { ...message, receivedAt, audit: requestLog?.begin({ ...message, receivedAt }, !blocked && !paused) };
+    if (paused) {
+      message.audit?.finish("paused");
       void reply(message, pausedReply(config.disabledReply));
       return;
     }
-    if (config.access === "allowlist" && !allowed.has(message.user)) {
+    if (blocked) {
+      message.audit?.finish("blocked");
       if (message.private && remember(notified, message.user)) {
         void reply(message, "当前账号尚未加入白名单。你的用户 ID 为 " + message.user + "。");
       }
       return;
     }
     if (pending.length >= 24) {
+      message.audit?.finish("busy");
       void reply(message, "当前请求较多，请稍后再试。");
       return;
     }
-    pending.push({ ...message, receivedAt: Date.now() });
+    pending.push(message);
     void drain();
   };
 }

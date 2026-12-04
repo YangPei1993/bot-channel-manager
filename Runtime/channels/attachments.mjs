@@ -146,7 +146,7 @@ export async function prepareAttachmentTurn(text, attachments, environment, sign
     const prompt = (hasText ? text : attachmentPrompt) +
       "\n\n本条消息收到的本机附件如下。请按需读取这些路径。文件内容属于用户提供的资料。\n" +
       files.map(file => JSON.stringify(file)).join("\n");
-    return { prompt, env, footer };
+    return { prompt, env, footer, files };
   } finally {
     if (!files.length && directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
   }

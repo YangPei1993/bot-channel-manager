@@ -2,6 +2,7 @@ import SwiftUI
 
 private enum SidebarSelection: Hashable {
     case overview
+    case requests
     case bot(UUID)
     case channel(UUID)
     case localCLIs
@@ -120,6 +121,21 @@ struct ContentView: View {
                             }
                         },
                         action: { selection = .overview }
+                    )
+                    SidebarNavRow(
+                        title: "请求记录",
+                        subtitle: nil,
+                        isSelected: selection == .requests,
+                        accent: AppTheme.brandPrimary,
+                        leading: {
+                            SquircleIconBadge(
+                                systemImage: "list.bullet.rectangle",
+                                gradient: AppTheme.brandGradient,
+                                size: 26
+                            )
+                        },
+                        trailing: { EmptyView() },
+                        action: { selection = .requests }
                     )
 
                     // 渠道列表
@@ -278,6 +294,8 @@ struct ContentView: View {
                 onAddChannel: { selection = .channel(store.addChannel($0)) },
                 onAddBot: { selection = .bot(store.addBot()) }
             )
+        case .requests:
+            RequestLogView()
         case .localCLIs:
             LocalCLIView(store: store, onAdd: { selection = .bot(store.addBot($0)) })
         case .bot(let id):

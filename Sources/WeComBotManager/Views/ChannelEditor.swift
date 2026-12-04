@@ -31,6 +31,7 @@ struct ChannelEditor: View {
                     accessPolicyCard
                     promptCard
                     sessionCard
+                    requestRecordingCard
                     runtimeLogCard
                 }
                 .frame(maxWidth: AppTheme.contentMaxWidth, alignment: .leading)
@@ -662,6 +663,20 @@ struct ChannelEditor: View {
                 .frame(maxWidth: 220)
             }
         }
+    }
+
+    private var requestRecordingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("记录请求和回复", isOn: $channel.recordsRequests)
+                .toggleStyle(.switch)
+                .font(.system(size: 13, weight: .semibold))
+            Text("消息与回复保存在本机，可在「请求记录」查看，保留 30 天。保存后重新启动渠道生效。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
     }
 
     // MARK: - 实时日志终端
