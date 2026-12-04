@@ -63,17 +63,31 @@ enum RequestLogPeriod: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum RequestLogMode: String, CaseIterable, Identifiable, Sendable {
+    case sessions, requests
+
+    var id: Self { self }
+    var title: String { self == .sessions ? "按会话" : "按请求" }
+}
+
+struct RequestSessionKey: Hashable, Sendable {
+    let channelID: String
+    let sessionID: String
+}
+
 struct RequestLogFilter: Equatable, Sendable {
+    var mode = RequestLogMode.sessions
     var period = RequestLogPeriod.day
     var result = RequestResultFilter.all
     var channelID = ""
-    var sessionID = ""
+    var session: RequestSessionKey?
     var search = ""
     var page = 0
 }
 
 struct RequestLogEntry: Identifiable, Sendable {
     let id: String
+    let channelID: String
     let channelName: String
     let platform: String
     let backendName: String
@@ -87,6 +101,36 @@ struct RequestLogEntry: Identifiable, Sendable {
     let backend: RequestBackendStatus
     let delivery: RequestDeliveryStatus
     let durationMs: Int?
+
+    var sessionKey: RequestSessionKey? {
+        guard let sessionID, !sessionID.isEmpty else { return nil }
+        return RequestSessionKey(channelID: channelID, sessionID: sessionID)
+    }
+}
+
+struct RequestSessionSummary: Identifiable, Sendable {
+    let id: RequestSessionKey
+    let channelName: String
+    let platform: String
+    let backendName: String
+    let chatID: String
+    let preview: String?
+    let firstActivity: Date
+    let lastActivity: Date
+    let total: Int
+    let succeeded: Int
+    let failed: Int
+    let deliveryFailed: Int
+
+    var title: String {
+        let headline = preview?.trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        return headline.isEmpty ? "会话 " + id.sessionID.prefix(8) : headline
+    }
+}
+
+struct RequestSessionPage: Sendable {
+    var requests: [RequestLogEntry] = []
+    var hasNextPage = false
 }
 
 struct RequestLogChannel: Identifiable, Sendable {
@@ -96,6 +140,7 @@ struct RequestLogChannel: Identifiable, Sendable {
 
 struct RequestLogPage: Sendable {
     var requests: [RequestLogEntry] = []
+    var sessions: [RequestSessionSummary] = []
     var channels: [RequestLogChannel] = []
     var total = 0
     var succeeded = 0

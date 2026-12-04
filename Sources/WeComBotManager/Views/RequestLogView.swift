@@ -5,6 +5,7 @@ struct RequestLogView: View {
     @State private var filter = RequestLogFilter()
     @State private var snapshot = RequestLogPage()
     @State private var selection: String?
+    @State private var sessionSelection: RequestSessionKey?
     @State private var loadFailed = false
 
     private var selectedRequest: RequestLogEntry? {
@@ -20,30 +21,29 @@ struct RequestLogView: View {
                     .foregroundStyle(.secondary)
                     .padding(10)
             }
-            if snapshot.requests.isEmpty {
-                ContentUnavailableView(
-                    "暂无请求记录",
-                    systemImage: "text.bubble",
-                    description: Text(filter == RequestLogFilter()
-                        ? "机器人收到新消息后，记录会显示在这里。"
-                        : "当前筛选条件下没有匹配的消息。")
-                )
-                .frame(maxHeight: .infinity)
-            } else {
+            if filter.mode == .sessions && !snapshot.sessions.isEmpty {
+                sessionPanel
+            } else if filter.mode == .requests && !snapshot.requests.isEmpty {
                 HSplitView {
                     requestList
                         .frame(minWidth: 205, idealWidth: 255)
                     if let selectedRequest {
-                        RequestLogDetail(entry: selectedRequest, focusedSession: filter.sessionID) { session in
-                            filter.sessionID = session
-                            filter.page = 0
-                        }
-                        .frame(minWidth: 285, maxWidth: .infinity)
+                        RequestLogDetail(entry: selectedRequest, focusedSession: filter.session, focus: showSession)
+                            .frame(minWidth: 285, maxWidth: .infinity)
                     } else {
                         ContentUnavailableView("选择请求", systemImage: "text.bubble")
                             .frame(minWidth: 285, maxWidth: .infinity)
                     }
                 }
+            } else {
+                ContentUnavailableView(
+                    filter.mode == .sessions ? "暂无会话记录" : "暂无请求记录",
+                    systemImage: "text.bubble",
+                    description: Text(filter.mode == .sessions
+                        ? "未关联会话的消息可以在「按请求」中查看。"
+                        : "当前筛选条件下没有匹配的消息。")
+                )
+                .frame(maxHeight: .infinity)
             }
             if filter.page > 0 || snapshot.hasNextPage {
                 pagination
@@ -80,19 +80,35 @@ struct RequestLogView: View {
                 }
             }
 
-            HStack(spacing: 20) {
-                metric("收到", count: snapshot.total, tint: .primary)
-                metric("执行成功", count: snapshot.succeeded, tint: .green)
-                metric("执行失败", count: snapshot.failed, tint: .orange)
-                    .help("包含执行超时")
-                metric("发送失败", count: snapshot.deliveryFailed, tint: .red)
-                Spacer(minLength: 0)
+            Picker("查看方式", selection: resettingPage(\.mode)) {
+                ForEach(RequestLogMode.allCases) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+
+            if filter.mode == .requests {
+                HStack(spacing: 20) {
+                    metric("收到", count: snapshot.total, tint: .primary)
+                    metric("执行成功", count: snapshot.succeeded, tint: .green)
+                    metric("执行失败", count: snapshot.failed, tint: .orange)
+                        .help("包含执行超时")
+                    metric("发送失败", count: snapshot.deliveryFailed, tint: .red)
+                    Spacer(minLength: 0)
+                }
             }
             VStack(alignment: .leading, spacing: 9) {
                 TextField("搜索内容、用户或聊天", text: resettingPage(\.search))
                     .textFieldStyle(.roundedBorder)
                 HStack(spacing: 9) {
-                    Picker("渠道", selection: resettingPage(\.channelID)) {
+                    Picker("渠道", selection: Binding(
+                        get: { filter.session?.channelID ?? filter.channelID },
+                        set: { channel in
+                            filter.session = nil
+                            filter.channelID = channel
+                            filter.page = 0
+                        }
+                    )) {
                         Text("全部渠道").tag("")
                         ForEach(snapshot.channels) { channel in
                             Text(channel.name.isEmpty ? "未命名渠道" : channel.name).tag(channel.id)
@@ -108,9 +124,9 @@ struct RequestLogView: View {
                 .labelsHidden()
                 .frame(maxWidth: 530, alignment: .leading)
 
-                if !filter.sessionID.isEmpty {
+                if filter.session != nil {
                     Button {
-                        filter.sessionID = ""
+                        filter.session = nil
                         filter.page = 0
                     } label: {
                         Label("清除会话筛选", systemImage: "xmark.circle")
@@ -121,6 +137,27 @@ struct RequestLogView: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 18)
+    }
+
+    private var sessionPanel: some View {
+        HSplitView {
+            List(snapshot.sessions, selection: $sessionSelection) { summary in
+                RequestSessionRow(summary: summary)
+                    .tag(summary.id)
+            }
+            .listStyle(.inset)
+            .accessibilityLabel("会话列表")
+            .frame(minWidth: 205, idealWidth: 255)
+
+            if let summary = snapshot.sessions.first(where: { $0.id == sessionSelection }) {
+                RequestSessionView(summary: summary, reader: reader)
+                    .id(summary.id)
+                    .frame(minWidth: 285, maxWidth: .infinity)
+            } else {
+                ContentUnavailableView("选择会话", systemImage: "bubble.left.and.bubble.right")
+                    .frame(minWidth: 285, maxWidth: .infinity)
+            }
+        }
     }
 
     private var requestList: some View {
@@ -179,6 +216,13 @@ struct RequestLogView: View {
         )
     }
 
+    private func showSession(_ session: RequestSessionKey) {
+        sessionSelection = session
+        filter.session = session
+        filter.mode = .sessions
+        filter.page = 0
+    }
+
     private func refresh(_ current: RequestLogFilter) async {
         do {
             let result = try await reader.read(current)
@@ -188,6 +232,9 @@ struct RequestLogView: View {
             if !snapshot.requests.contains(where: { $0.id == selection }) {
                 selection = snapshot.requests.first?.id
             }
+            if !snapshot.sessions.contains(where: { $0.id == sessionSelection }) {
+                sessionSelection = snapshot.sessions.first?.id
+            }
         } catch {
             if !Task.isCancelled, current == filter { loadFailed = true }
         }
@@ -196,8 +243,8 @@ struct RequestLogView: View {
 
 private struct RequestLogDetail: View {
     let entry: RequestLogEntry
-    let focusedSession: String
-    let focus: (String) -> Void
+    let focusedSession: RequestSessionKey?
+    let focus: (RequestSessionKey) -> Void
 
     var body: some View {
         ScrollView {
@@ -223,17 +270,12 @@ private struct RequestLogDetail: View {
                     }
                 }
 
-                if let session = entry.sessionID, focusedSession != session {
-                    Button("只看本会话") { focus(session) }
+                if let session = entry.sessionKey, focusedSession != session {
+                    Button("查看完整会话") { focus(session) }
                 }
 
                 Divider()
-                content("收到的消息", text: entry.input,
-                        fallback: entry.attachmentNames.isEmpty ? "无正文记录" : "纯附件消息")
-                if !entry.attachmentNames.isEmpty {
-                    content("附件", text: entry.attachmentNames.joined(separator: "\n"), fallback: "")
-                }
-                content("机器人回复", text: entry.reply, fallback: "暂无回复")
+                RequestExchange(entry: entry)
             }
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -248,6 +290,22 @@ private struct RequestLogDetail: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .font(.caption)
+    }
+
+}
+
+struct RequestExchange: View {
+    let entry: RequestLogEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            content("收到的消息", text: entry.input,
+                    fallback: entry.attachmentNames.isEmpty ? "无正文记录" : "纯附件消息")
+            if !entry.attachmentNames.isEmpty {
+                content("附件", text: entry.attachmentNames.joined(separator: "\n"), fallback: "")
+            }
+            content("机器人回复", text: entry.reply, fallback: "暂无回复")
+        }
     }
 
     private func content(_ title: String, text: String?, fallback: String) -> some View {

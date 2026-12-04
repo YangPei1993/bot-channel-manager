@@ -2,7 +2,7 @@
   <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
   <h1>机器人渠道管理</h1>
   <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
-  <p>macOS · SwiftUI · 1.8.0 · MIT</p>
+  <p>macOS · SwiftUI · 1.8.1 · MIT</p>
 </div>
 
 在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
@@ -98,7 +98,9 @@ flowchart LR
 
 ## 请求记录
 
-从侧栏打开「请求记录」，可查看各渠道接收的消息、机器人回复、用户和聊天标识、会话编号及后端耗时。可按渠道、时间和结果筛选，搜索消息与回复，或从详情里点「只看本会话」查看同一会话的来回消息。
+从侧栏打开「请求记录」，默认按会话查看。会话按最近活动排序，汇总消息数、执行成功、执行失败和发送失败。选中会话可按时间顺序查看消息、附件名称和机器人回复。时间、结果和内容搜索用于查找会话，汇总与详情包含该会话在保留期内的全部消息。发送 `/new` 或达到闲置过期时间后，后续消息出现在新的会话。
+
+切换「按请求」可查看单条请求的用户和聊天标识、会话编号及执行耗时。白名单拦截等未关联会话的请求也可在此查看。单条请求可以跳转到对应的完整会话。
 
 后端执行结果与回复发送状态分别记录。权限拦截、重开会话和纯附件下载失败等也有各自的状态。企微流式回复显示「已提交企微连接」。白名单拦截和暂停时保留请求状态与机器人提示，省略收到的正文。附件记录文件名，消息和回复各最多保留约 3.2 万字符。
 
@@ -112,6 +114,7 @@ flowchart LR
 
 ```bash
 swift build
+swift test
 ./script/build_and_run.sh
 BOT_CHANNEL_MODULE_ROOT="$HOME/Library/Application Support/WeComBotManager/runtime/node_modules" \
   node --test Tests/channels.test.mjs

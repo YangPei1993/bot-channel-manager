@@ -4,13 +4,155 @@ import SQLite3
 actor RequestLogReader {
     private let path: URL
     private let pageSize = 60
+    private let timelineSize = 30
 
     init(path: URL) {
         self.path = path
     }
 
     func read(_ filter: RequestLogFilter, now: Date = .now) throws -> RequestLogPage {
-        guard FileManager.default.fileExists(atPath: path.path) else { return RequestLogPage() }
+        try withDatabase { database in
+            var page = RequestLogPage()
+            try query(database, """
+            SELECT channel_id, channel_name, max(received_at) AS latest FROM requests
+            GROUP BY channel_id ORDER BY latest DESC
+            """) { row in
+                page.channels.append(RequestLogChannel(id: row.text(0), name: row.text(1)))
+            }
+
+            let start = cutoff(filter.period, now: now)
+            let search = filter.search.trimmed
+            let channel = filter.session?.channelID ?? filter.channelID
+            let session = filter.session?.sessionID ?? ""
+            let scope = """
+            received_at >= ? AND (? = '' OR channel_id = ?) AND (? = '' OR session_id = ?)
+            AND (? = '' OR instr(lower(coalesce(input, '') || char(10) || coalesce(reply, '') ||
+              char(10) || user_id || char(10) || chat_id || char(10) || channel_name ||
+              char(10) || backend_name || char(10) || attachments || char(10) || coalesce(session_id, '')), lower(?)) > 0)
+            """
+            let arguments: [Parameter] = [.number(start), .text(channel), .text(channel),
+                                          .text(session), .text(session), .text(search), .text(search)]
+            let outcome = condition(for: filter.result)
+            let offset = filter.page * pageSize
+
+            switch filter.mode {
+            case .sessions:
+                let retentionStart = cutoff(.month, now: now)
+                try query(database, """
+                WITH matching AS (
+                    SELECT DISTINCT channel_id, session_id FROM requests
+                    WHERE \(scope)\(outcome) AND session_id <> ''
+                ), grouped AS (
+                    SELECT r.channel_id, r.session_id, min(r.received_at) AS first_activity,
+                           max(r.received_at) AS last_activity, count(*) AS total,
+                           sum(r.backend_status = 'success') AS succeeded,
+                           sum(r.backend_status IN ('failed', 'timeout')) AS failed,
+                           sum(r.delivery_status = 'failed') AS delivery_failed
+                    FROM matching m JOIN requests r
+                      ON r.channel_id = m.channel_id AND r.session_id = m.session_id
+                    WHERE r.received_at >= ?
+                    GROUP BY r.channel_id, r.session_id
+                    ORDER BY last_activity DESC, r.channel_id, r.session_id
+                    LIMIT ? OFFSET ?
+                )
+                SELECT g.channel_id, g.session_id, latest.channel_name, latest.platform, latest.backend_name,
+                       latest.chat_id, (
+                           SELECT substr(earlier.input, 1, 160) FROM requests earlier
+                           WHERE earlier.channel_id = g.channel_id AND earlier.session_id = g.session_id
+                             AND earlier.received_at >= g.first_activity AND earlier.backend_status <> 'reset'
+                             AND length(trim(earlier.input)) > 0
+                           ORDER BY earlier.received_at, earlier.rowid LIMIT 1
+                       ), g.first_activity, g.last_activity, g.total, g.succeeded, g.failed, g.delivery_failed
+                FROM grouped g JOIN requests latest ON latest.id = (
+                    SELECT id FROM requests
+                    WHERE channel_id = g.channel_id AND session_id = g.session_id AND received_at = g.last_activity
+                    ORDER BY rowid DESC LIMIT 1
+                )
+                ORDER BY g.last_activity DESC, g.channel_id, g.session_id
+                """, arguments + [.number(retentionStart), .number(Int64(pageSize + 1)), .number(Int64(offset))]) { row in
+                    page.sessions.append(RequestSessionSummary(
+                        id: RequestSessionKey(channelID: row.text(0), sessionID: row.text(1)),
+                        channelName: row.text(2), platform: row.text(3), backendName: row.text(4),
+                        chatID: row.text(5), preview: row.optionalText(6),
+                        firstActivity: row.date(7), lastActivity: row.date(8),
+                        total: row.integer(9), succeeded: row.integer(10), failed: row.integer(11),
+                        deliveryFailed: row.integer(12)
+                    ))
+                }
+                if page.sessions.count > pageSize {
+                    page.sessions.removeLast()
+                    page.hasNextPage = true
+                }
+            case .requests:
+                try query(database, """
+                SELECT count(*), sum(backend_status = 'success'), sum(backend_status IN ('failed', 'timeout')),
+                       sum(delivery_status = 'failed') FROM requests WHERE \(scope)
+                """, arguments) { row in
+                    page.total = row.integer(0)
+                    page.succeeded = row.integer(1)
+                    page.failed = row.integer(2)
+                    page.deliveryFailed = row.integer(3)
+                }
+                let entries = try readEntries(database, where: scope + outcome, order: "received_at DESC, id DESC",
+                                              arguments: arguments, limit: pageSize, offset: offset)
+                page.requests = entries.requests
+                page.hasNextPage = entries.hasNextPage
+            }
+            return page
+        } ?? RequestLogPage()
+    }
+
+    func readSession(_ key: RequestSessionKey, page: Int, now: Date = .now) throws -> RequestSessionPage {
+        try withDatabase { database in
+            try readEntries(database, where: "channel_id = ? AND session_id = ? AND received_at >= ?",
+                            order: "received_at ASC, rowid ASC",
+                            arguments: [.text(key.channelID), .text(key.sessionID), .number(cutoff(.month, now: now))],
+                            limit: timelineSize, offset: page * timelineSize)
+        } ?? RequestSessionPage()
+    }
+
+    private func cutoff(_ period: RequestLogPeriod, now: Date) -> Int64 {
+        Int64((now.timeIntervalSince1970 - Double(period.rawValue * 86_400)) * 1000)
+    }
+
+    private func condition(for outcome: RequestResultFilter) -> String {
+        switch outcome {
+        case .all: ""
+        case .success: " AND backend_status = 'success'"
+        case .backendFailure: " AND backend_status IN ('failed', 'timeout')"
+        case .deliveryFailure: " AND delivery_status = 'failed'"
+        case .active: " AND (backend_status IN ('queued', 'running') OR delivery_status = 'pending')"
+        }
+    }
+
+    private func readEntries(_ database: OpaquePointer, where scope: String, order: String,
+                             arguments: [Parameter], limit: Int, offset: Int) throws -> RequestSessionPage {
+        var page = RequestSessionPage()
+        try query(database, """
+        SELECT id, channel_id, channel_name, platform, backend_name, user_id, chat_id, session_id, received_at,
+               input, attachments, reply, backend_status, delivery_status, backend_duration_ms
+        FROM requests WHERE \(scope)
+        ORDER BY \(order) LIMIT ? OFFSET ?
+        """, arguments + [.number(Int64(limit + 1)), .number(Int64(offset))]) { row in
+            if page.requests.count == limit {
+                page.hasNextPage = true
+                return
+            }
+            page.requests.append(RequestLogEntry(
+                id: row.text(0), channelID: row.text(1), channelName: row.text(2), platform: row.text(3),
+                backendName: row.text(4), userID: row.text(5), chatID: row.text(6), sessionID: row.optionalText(7),
+                receivedAt: row.date(8), input: row.optionalText(9),
+                attachmentNames: (try? JSONDecoder().decode([String].self, from: Data(row.text(10).utf8))) ?? [],
+                reply: row.optionalText(11), backend: RequestBackendStatus(rawValue: row.text(12)) ?? .skipped,
+                delivery: RequestDeliveryStatus(rawValue: row.text(13)) ?? .none,
+                durationMs: sqlite3_column_type(row.statement, 14) == SQLITE_NULL ? nil : row.integer(14)
+            ))
+        }
+        return page
+    }
+
+    private func withDatabase<Result>(_ read: (OpaquePointer) throws -> Result) throws -> Result? {
+        guard FileManager.default.fileExists(atPath: path.path) else { return nil }
         var database: OpaquePointer?
         defer { sqlite3_close(database) }
         // 渠道退出后 WAL 辅助文件可能已清除，SQLite 需要重建它们才能读取历史。
@@ -22,66 +164,7 @@ actor RequestLogReader {
             throw ReadError.database
         }
         defer { sqlite3_exec(database, "ROLLBACK", nil, nil, nil) }
-
-        var page = RequestLogPage()
-        try query(database, """
-        SELECT channel_id, channel_name, max(received_at) AS latest FROM requests
-        GROUP BY channel_id ORDER BY latest DESC
-        """) { row in
-            page.channels.append(RequestLogChannel(id: row.text(0), name: row.text(1)))
-        }
-
-        let start = Int64((now.timeIntervalSince1970 - Double(filter.period.rawValue * 86_400)) * 1000)
-        let search = filter.search.trimmed
-        let scope = """
-        received_at >= ? AND (? = '' OR channel_id = ?) AND (? = '' OR session_id = ?)
-        AND (? = '' OR instr(lower(coalesce(input, '') || char(10) || coalesce(reply, '') ||
-          char(10) || user_id || char(10) || chat_id || char(10) || channel_name ||
-          char(10) || backend_name || char(10) || attachments), lower(?)) > 0)
-        """
-        let arguments: [Parameter] = [.number(start), .text(filter.channelID), .text(filter.channelID),
-                                      .text(filter.sessionID), .text(filter.sessionID), .text(search), .text(search)]
-
-        try query(database, """
-        SELECT count(*), sum(backend_status = 'success'), sum(backend_status IN ('failed', 'timeout')),
-               sum(delivery_status = 'failed') FROM requests WHERE \(scope)
-        """, arguments) { row in
-            page.total = row.integer(0)
-            page.succeeded = row.integer(1)
-            page.failed = row.integer(2)
-            page.deliveryFailed = row.integer(3)
-        }
-
-        let outcome: String
-        switch filter.result {
-        case .all: outcome = ""
-        case .success: outcome = " AND backend_status = 'success'"
-        case .backendFailure: outcome = " AND backend_status IN ('failed', 'timeout')"
-        case .deliveryFailure: outcome = " AND delivery_status = 'failed'"
-        case .active: outcome = " AND (backend_status IN ('queued', 'running') OR delivery_status = 'pending')"
-        }
-        try query(database, """
-        SELECT id, channel_name, platform, backend_name, user_id, chat_id, session_id, received_at,
-               input, attachments, reply, backend_status, delivery_status, backend_duration_ms
-        FROM requests WHERE \(scope)\(outcome)
-        ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?
-        """, arguments + [.number(Int64(pageSize + 1)), .number(Int64(filter.page * pageSize))]) { row in
-            if page.requests.count == pageSize {
-                page.hasNextPage = true
-                return
-            }
-            page.requests.append(RequestLogEntry(
-                id: row.text(0), channelName: row.text(1), platform: row.text(2), backendName: row.text(3),
-                userID: row.text(4), chatID: row.text(5), sessionID: row.optionalText(6),
-                receivedAt: Date(timeIntervalSince1970: Double(row.integer(7)) / 1000),
-                input: row.optionalText(8),
-                attachmentNames: (try? JSONDecoder().decode([String].self, from: Data(row.text(9).utf8))) ?? [],
-                reply: row.optionalText(10), backend: RequestBackendStatus(rawValue: row.text(11)) ?? .skipped,
-                delivery: RequestDeliveryStatus(rawValue: row.text(12)) ?? .none,
-                durationMs: sqlite3_column_type(row.statement, 13) == SQLITE_NULL ? nil : row.integer(13)
-            ))
-        }
-        return page
+        return try read(database)
     }
 
     private enum Parameter {
@@ -103,6 +186,7 @@ actor RequestLogReader {
 
         func text(_ column: Int32) -> String { optionalText(column) ?? "" }
         func integer(_ column: Int32) -> Int { Int(sqlite3_column_int64(statement, column)) }
+        func date(_ column: Int32) -> Date { Date(timeIntervalSince1970: Double(integer(column)) / 1000) }
     }
 
     private func query(_ database: OpaquePointer, _ sql: String, _ parameters: [Parameter] = [],
