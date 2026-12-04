@@ -178,7 +178,7 @@ extension BackendKind {
     var shortDescription: String {
         switch self {
         case .openMausBot: "复用桌面端机器人或频道"
-        case .codex: "使用本机 Codex CLI 只读运行"
+        case .codex: "使用本机 Codex CLI，执行权限按渠道设置"
         case .claude, .gemini, .opencode: "使用本机 CLI 计划模式"
         case .cursor: "使用本机 CLI Ask 模式"
         case .custom: "接入自定义命令行与脚本"

@@ -121,6 +121,14 @@ enum ChannelAccess: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum CodexSandbox: String, Codable, CaseIterable, Identifiable {
+    case readOnly = "read-only"
+    case fullAccess = "danger-full-access"
+
+    var id: Self { self }
+    var title: String { self == .readOnly ? "只读沙箱" : "完整访问" }
+}
+
 struct ChannelConfiguration: Codable, Identifiable {
     static let defaultDisabledReply = "当前机器人已暂停 AI 回复，请稍后再试。"
 
@@ -136,12 +144,13 @@ struct ChannelConfiguration: Codable, Identifiable {
     var promptMarkdown: String?
     private var requestRecording: Bool?
     private var replyStreaming: Bool?
+    private var codexSandboxMode: CodexSandbox?
     private var platformValue: ChannelPlatform?
     private var accessValue: ChannelAccess?
 
     private enum CodingKeys: String, CodingKey {
         case id, name, profileID, botID, secret, appToken, allowedUsers, disabledReply, sessionExpiryHours
-        case promptMarkdown, requestRecording, replyStreaming
+        case promptMarkdown, requestRecording, replyStreaming, codexSandboxMode
         case platformValue = "platform"
         case accessValue = "access"
     }
@@ -182,6 +191,11 @@ struct ChannelConfiguration: Codable, Identifiable {
     var streamsReplies: Bool {
         get { replyStreaming ?? false }
         set { replyStreaming = newValue }
+    }
+
+    var codexSandbox: CodexSandbox {
+        get { codexSandboxMode ?? .readOnly }
+        set { codexSandboxMode = newValue }
     }
 
     var hasCredential: Bool {

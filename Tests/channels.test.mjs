@@ -610,6 +610,8 @@ for (const [access, streaming] of [["everyone", true], ["everyone", false], ["al
     const sockets = new Set();
     const downloadedPaths = [];
     const previewFrames = [];
+    let resetAttempts = 0;
+    let resetDestination;
     const key = Buffer.alloc(32, 9);
     const report = Buffer.from("姓名,数量\n样例,42");
     function encrypt(bytes) {
@@ -680,6 +682,16 @@ globalThis.fetch = async url => {
           socket.on("message", payload => {
             const frame = JSON.parse(payload);
             const requestID = frame.cmd === "aibot_send_msg" ? activeRequest : frame.headers.req_id;
+            if (requestID === "reset" && frame.cmd === "aibot_send_msg") {
+              resetAttempts++;
+              resetDestination = [frame.body.chatid, frame.body.chat_type];
+              if (streaming && resetAttempts === 1) {
+                socket.send(JSON.stringify({
+                  headers: { req_id: frame.headers.req_id }, errcode: 45009, errmsg: "fixture retry"
+                }));
+                return;
+              }
+            }
             socket.send(JSON.stringify({ headers: { req_id: frame.headers.req_id }, errcode: 0 }));
             if (frame.cmd === "aibot_subscribe") {
               socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "msg" },
@@ -726,8 +738,9 @@ globalThis.fetch = async url => {
                 }
                 activeRequest = "reset";
                 socket.send(JSON.stringify({ cmd: "aibot_msg_callback", headers: { req_id: "reset" },
-                  body: { msgid: "reset", chattype: "group", chatid: "group",
-                    from: { userid: "unknown" }, msgtype: "text", text: { content: "@Test Bot /new" } } }));
+                  body: { msgid: "reset", chattype: streaming ? "group" : "single",
+                    chatid: streaming ? "group" : undefined, from: { userid: "unknown" },
+                    msgtype: "text", text: { content: streaming ? "@Test Bot /new" : "/new" } } }));
               } else resolve(reply);
             }
           });
@@ -740,9 +753,12 @@ globalThis.fetch = async url => {
       const result = await answer;
       if (access === "everyone") {
         assert.equal(result, resetReply);
-        for (const requestID of ["msg", "media", "pure", "reset"]) {
+        for (const requestID of ["msg", "media", "pure"]) {
           assert.equal(previewFrames.find(frame => frame.requestID === requestID)?.text, " ");
         }
+        assert.ok(previewFrames.every(frame => frame.requestID !== "reset"));
+        assert.equal(resetAttempts, streaming ? 2 : 1);
+        assert.deepEqual(resetDestination, streaming ? ["group", 2] : ["unknown", 1]);
         assert.deepEqual(previewFrames.filter(frame => frame.text.trim()), streaming ? [
           { requestID: "media", text: "**处理进度**\n\n正在查资料" },
           { requestID: "media", text: "input" }
@@ -764,13 +780,15 @@ globalThis.fetch = async url => {
           await delay(10);
           rows = query.all();
         }
-        assert.ok(rows.every(row => row.delivery_status === (access === "everyone" ? "submitted" : "sent")));
+        assert.ok(rows.every(row => row.delivery_status === (
+          access === "everyone" && row.backend_status !== "reset" ? "submitted" : "sent"
+        )));
         if (access === "everyone") {
           assert.deepEqual(rows.map(row => row.backend_status), ["success", "success", "success", "reset"]);
           assert.equal(rows[1].input, "@Test Bot 看附件");
           assert.deepEqual(JSON.parse(rows[1].attachments), ["attachment.png", "报表.csv"]);
           assert.equal(rows[1].session_id, rows[2].session_id);
-          assert.notEqual(rows[2].session_id, rows[3].session_id);
+          assert.notEqual(rows[streaming ? 2 : 0].session_id, rows[3].session_id);
           assert.equal(rows[3].reply, resetReply);
         } else {
           assert.equal(rows.length, 1);
@@ -793,3 +811,82 @@ globalThis.fetch = async url => {
     }
   });
 }
+
+test("企微长回复在流式窗口结束前收起旧气泡，再单独发送完整结果", { timeout: 5000 }, async () => {
+  const require = createRequire(join(moduleRoot, "resolve.cjs"));
+  const { WebSocketServer } = require("ws");
+  const directory = await mkdtemp(join(tmpdir(), "wecom-long-reply-test-"));
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  const frames = [];
+  let bridge;
+  let timeout;
+  try {
+    await once(server, "listening");
+    const config = join(directory, "channel.json");
+    const preload = join(directory, "clock.mjs");
+    // 缩短回环测试的等待时间，保留真实桥接源码和发送流程。
+    await writeFile(preload, `
+const original = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) =>
+  original(fn, ms > 270000 && ms <= 285000 ? 180 : ms, ...args);
+`);
+    await writeFile(config, JSON.stringify({
+      logLevel: "error", streamingReplies: true,
+      bots: [{
+        id: "test", botId: "test", secret: "fixture", adapter: "generic", allowedUsers: ["*"],
+        wsUrl: "ws://127.0.0.1:" + server.address().port,
+        generic: {
+          command: [process.execPath, "-e", `
+            import { writeSync } from "node:fs";
+            const preview = text => writeSync(3, JSON.stringify({ text, progress: true }) + "\\n");
+            preview("已开始查找");
+            setTimeout(() => preview("此增量发生在收尾之后"), 330);
+            setTimeout(() => process.stdout.write("最终回答"), 450);
+          `, "--", "{prompt}"],
+          promptVia: "arg", streamSource: "events", timeoutMs: 3500
+        }
+      }]
+    }));
+    const complete = new Promise((resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error("未收到模拟长任务的最终回复。")), 3000);
+      server.on("connection", socket => {
+        socket.on("message", payload => {
+          const frame = JSON.parse(payload);
+          socket.send(JSON.stringify({ headers: { req_id: frame.headers.req_id }, errcode: 0 }));
+          if (frame.cmd === "aibot_subscribe") {
+            socket.send(JSON.stringify({
+              cmd: "aibot_msg_callback", headers: { req_id: "long-reply" },
+              body: { msgid: "long-reply", chattype: "single", from: { userid: "user" },
+                msgtype: "text", text: { content: "示例长任务" } }
+            }));
+          } else if (frame.body?.stream) {
+            const stream = frame.body.stream;
+            frames.push({ finish: stream.finish, text: stream.content });
+          } else if (frame.cmd === "aibot_send_msg") {
+            frames.push({ complete: frame.body.markdown.content });
+            resolve();
+          }
+        });
+      });
+    });
+    bridge = spawn(process.execPath, [
+      "--import", preload, fileURLToPath(new URL("../Runtime/wecom-entry.mjs", import.meta.url)),
+      join(moduleRoot, "wecom-agent-bridge/dist/index.js"), "everyone", "start", "--config", config
+    ], { stdio: "ignore" });
+    await complete;
+    assert.deepEqual(frames, [
+      { finish: false, text: " " },
+      { finish: false, text: "**处理进度**\n\n已开始查找" },
+      { finish: true, text: "**处理进度**\n\n已开始查找\n\n仍在处理。完成后会另发完整回复。" },
+      { complete: "最终回答" }
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    const exiting = bridge && bridge.exitCode == null && bridge.signalCode == null ? once(bridge, "exit") : undefined;
+    bridge?.kill("SIGTERM");
+    for (const socket of server.clients) socket.terminate();
+    server.close();
+    if (exiting) await exiting;
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -29,6 +29,7 @@ struct ChannelEditor: View {
                     basicsCard
                     credentialsCard
                     accessPolicyCard
+                    if boundProfile?.kind == .codex { codexPermissionCard }
                     promptCard
                     sessionCard
                     replyStreamingCard
@@ -662,6 +663,30 @@ struct ChannelEditor: View {
                 )
                 .accessibilityLabel("闲置过期时间（小时）")
                 .frame(maxWidth: 220)
+            }
+        }
+    }
+
+    private var codexPermissionCard: some View {
+        SurfaceCard(
+            title: "Codex 执行权限",
+            subtitle: "保存后重新启动渠道生效。",
+            icon: "terminal",
+            iconColor: channel.platform.brandColor
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("沙箱模式", selection: $channel.codexSandbox) {
+                    ForEach(CodexSandbox.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(channel.codexSandbox == .fullAccess
+                     ? "获准用户可以触发 Codex 在本机账号权限内执行命令，无需沙箱审批。"
+                     : "Codex 在只读沙箱内执行。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

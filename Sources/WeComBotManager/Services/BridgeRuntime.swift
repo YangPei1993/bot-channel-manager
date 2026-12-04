@@ -98,6 +98,7 @@ struct BridgeRuntime {
                 throw WorkspaceError.message("请在「本机 CLI」中检测或安装\(profile.kind.title)，或填写可执行文件路径。")
             }
             command = [node.path, wrapper.path, profile.kind.rawValue, try executablePath(available), profile.target.trimmed]
+                + (profile.kind == .codex ? ["", channel.codexSandbox.rawValue] : [])
             input = .stdin
         case .custom:
             let executable = try executablePath(profile.executable.trimmed)

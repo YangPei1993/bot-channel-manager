@@ -34,7 +34,7 @@ test("渠道关闭时一次发送，开启时转发同一条请求的 stdout 增
   }
 });
 
-test("Codex 流式模式保留只读、图片及续聊，忽略工具输出", async () => {
+test("Codex 流式运行应用渠道权限，保留图片及续聊，忽略工具输出", async () => {
   const directory = await mkdtemp(join(tmpdir(), "channel-codex-stream-"));
   const cli = join(directory, "cli.mjs");
   const imageLog = join(directory, "image");
@@ -42,8 +42,9 @@ test("Codex 流式模式保留只读、图片及续聊，忽略工具输出", as
     await writeFile(cli, `#!/usr/bin/env node
 import assert from "node:assert/strict";
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 assert.ok(process.argv.includes("app-server"));
+const sandbox = readFileSync("sandbox-mode", "utf8");
 const threadId = "cabefdec-41c7-4c8c-a39d-13518b8fdb91";
 const turnId = "turn-1";
 const item = { id: "assistant", type: "agentMessage", phase: "final_answer", text: "" };
@@ -52,7 +53,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (method === "initialize") emit({ id, result: {} });
   if (method === "thread/start" || method === "thread/resume") {
-    assert.equal(params.sandbox, "read-only");
+    assert.equal(params.sandbox, sandbox);
     assert.equal(params.approvalPolicy, "never");
     if (method === "thread/resume") assert.equal(params.threadId, threadId);
     appendFileSync("calls", method + "\\n");
@@ -60,7 +61,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (method === "turn/start") {
     assert.equal(params.threadId, threadId);
-    assert.equal(params.sandboxPolicy.type, "readOnly");
+    assert.equal(params.sandboxPolicy.type, sandbox === "danger-full-access" ? "dangerFullAccess" : "readOnly");
     assert.equal(params.approvalPolicy, "never");
     assert.equal(params.input[0].type, "text");
     if (params.input.length > 1) {
@@ -83,9 +84,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }
 `, { mode: 0o700 });
+    await writeFile(join(directory, "sandbox-mode"), "read-only");
     const config = {
       workDir: directory,
-      generic: { command: [process.execPath, backend, "codex", cli], streamSource: "events",
+      generic: { command: [process.execPath, backend, "codex", cli, ""], streamSource: "events",
         promptVia: "stdin", timeoutMs: 3500, context: { directory, scope: "codex-stream", expiryHours: 24 } }
     };
     const signal = new AbortController().signal;
@@ -114,9 +116,42 @@ for await (const line of createInterface({ input: process.stdin })) {
       { text: "第一段", progress: false },
       { text: "第一段第二段", progress: false }
     ]);
+    await writeFile(join(directory, "sandbox-mode"), "danger-full-access");
+    const fullConfig = { ...config, generic: { ...config.generic,
+      command: [...config.generic.command, "", "danger-full-access"] } };
+    const previews = [];
+    const fullAnswer = await runCommand(fullConfig, "切换权限后续聊", signal, "chat", Date.now(), [], undefined,
+      text => previews.push(text));
+    assert.equal(fullAnswer, "第一段第二段");
+    assert.deepEqual(previews, ["第一段", "第一段第二段"]);
+    assert.equal(await readFile(join(directory, "calls"), "utf8"), "thread/start\nthread/resume\nthread/start\nthread/resume\n");
   } finally {
     const storedImage = await readFile(imageLog, "utf8").catch(() => "");
     if (storedImage) await rm(dirname(storedImage), { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Codex 完整访问在普通回复中关闭沙箱审批", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "channel-codex-full-"));
+  const cli = join(directory, "cli.mjs");
+  try {
+    await writeFile(cli, `#!/usr/bin/env node
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+assert.equal(args[0], "exec");
+assert.equal(args[args.indexOf("--sandbox") + 1], "danger-full-access");
+assert.equal(args[args.indexOf("-c") + 1], 'approval_policy="never"');
+for await (const chunk of process.stdin) {}
+writeFileSync(args[args.indexOf("--output-last-message") + 1], "普通回复");
+`, { mode: 0o700 });
+    const config = { workDir: directory, generic: {
+      command: [process.execPath, backend, "codex", cli, "", "", "danger-full-access"],
+      promptVia: "stdin", timeoutMs: 2500
+    } };
+    assert.equal(await runCommand(config, "示例", new AbortController().signal), "普通回复");
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });

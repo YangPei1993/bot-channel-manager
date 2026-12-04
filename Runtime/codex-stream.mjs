@@ -28,7 +28,7 @@ function connect(executable, notification) {
   const lines = jsonLines(child.stdout, message => {
     if (!message || typeof message !== "object") return;
     if (message.id != null && message.method) {
-      // 渠道按只读、禁止审批运行，拒绝需要客户端处理的授权请求。
+      // 渠道不处理需要客户端交互的授权请求。
       if (!ended) write({ id: message.id, error: { code: -32601, message: "Unavailable in channel mode" } });
       return;
     }
@@ -77,7 +77,7 @@ function connect(executable, notification) {
   };
 }
 
-export async function streamCodex({ cli, model, text, images, store, instructions, preview }) {
+export async function streamCodex({ cli, model, text, images, store, instructions, preview, sandbox = "read-only" }) {
   let threadID;
   let turnID;
   let submitted = false;
@@ -123,9 +123,9 @@ export async function streamCodex({ cli, model, text, images, store, instruction
   let turn;
   let success = false;
   try {
-    const config = { cwd: process.cwd(), sandbox: "read-only", approvalPolicy: "never", ...(model ? { model } : {}) };
+    const config = { cwd: process.cwd(), sandbox, approvalPolicy: "never", ...(model ? { model } : {}) };
     await client.request("initialize", {
-      clientInfo: { name: "bot_channel_manager", title: "Bot Channel Manager", version: "1.9.2" }
+      clientInfo: { name: "bot_channel_manager", title: "Bot Channel Manager", version: "1.9.5" }
     });
     client.send({ method: "initialized" });
 
@@ -145,7 +145,8 @@ export async function streamCodex({ cli, model, text, images, store, instruction
 
     submitted = true;
     const started = await client.request("turn/start", {
-      threadId: threadID, approvalPolicy: "never", sandboxPolicy: { type: "readOnly" },
+      threadId: threadID, approvalPolicy: "never",
+      sandboxPolicy: { type: sandbox === "danger-full-access" ? "dangerFullAccess" : "readOnly" },
       input: [{ type: "text", text: turn.prompt }, ...images.map(path => ({ type: "localImage", path }))]
     });
     turnID = started?.turn?.id;

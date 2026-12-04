@@ -14,7 +14,8 @@ function patchBridge(url, edits, preference, streamSource) {
     ["prepareAttachmentTurn", "attachments"],
     ["wecomAttachments", "wecom-media"],
     ["wecomRequestLog, backendFailure", "request-log"],
-    ["observePreview, streamFlag, streamingEnabled", "streaming"]
+    ["observePreview, streamFlag, streamingEnabled", "streaming"],
+    ["closeWecomStream, scheduleWecomStreamClose", "wecom-stream-lifecycle"]
   ].map(([names, module]) => "import { " + names + " } from " +
     JSON.stringify(new URL("./channels/" + module + ".mjs", import.meta.url).href) + ";\n").join("");
   registerHooks({
@@ -47,12 +48,15 @@ const conversationEdits = [
     'msg.audit?.finish("skipped"); await orchestrator.finish("（空消息）");'],
   [/if \(msg\.replyContext\.chattype === "group"\) \{/g,
     'if (msg.replyContext.chattype === "group" && prompt.trim()) {'],
+  [/await orchestrator\.sendPlaceholder\(\);/g,
+    "const rawPrompt = wecomCommandPrompt(msg.prompt, msg.replyContext.chattype); "
+      + 'if (msg.attachments.length || rawPrompt.trim() !== "/new") await orchestrator.sendPlaceholder();'],
   [/prompt,\s*sessionId: msg\.replyContext\.chatid,/g,
     "prompt, audit: msg.audit, attachments: msg.attachments, "
       + 'streamPreview: streamingEnabled(streamingSettings) ? (text, progress) => { '
       + 'const display = progress ? "**处理进度**\\n\\n" + text : text; '
       + "if (Buffer.byteLength(display) <= 20480) void orchestrator.pushChunk(display); } : undefined, "
-      + "rawPrompt: wecomCommandPrompt(msg.prompt, msg.replyContext.chattype), sessionId: msg.replyContext.chatid,"],
+      + "rawPrompt, sessionId: msg.replyContext.chatid,"],
   [/const args = this\.opts\.promptVia === "arg" \? this\.opts\.command\.map\([^\n]+\) : this\.opts\.command;/g,
     ""],
   [/this\.run\(args, msg\.workDir \?\? this\.opts\.workDir, msg\.prompt\)/g,
@@ -78,10 +82,21 @@ const conversationEdits = [
       + "observePreview(child, channelStreamSource, update, true);"],
   [/this\.log\.error\(`Message \$\{msg\.msgid\} failed: \$\{err\.message\}`\);/g,
     "msg.audit?.finish(backendFailure(err)); this.log.error(`Message ${msg.msgid} failed: ${err.message}`);"],
+  [/this\.inflight\.add\(msg\.msgid\);\s*try \{\s*const orchestrator = new ReplyOrchestrator/g,
+    "this.inflight.add(msg.msgid); let orchestrator; try { orchestrator = new ReplyOrchestrator"],
+  [/try \{\s*const orchestrator = new ReplyOrchestrator\(this\.makeTransport\(\), msg, this\.log\);\s*await orchestrator\.finish\(`/g,
+    "try { orchestrator ??= new ReplyOrchestrator(this.makeTransport(), msg, this.log); await orchestrator.finish(`"],
+  [/this\.placeholderSent = true;/g,
+    "this.placeholderSent = true; this.streamDeadline = scheduleWecomStreamClose(this, STREAM_SAFE_TIMEOUT_MS);"],
+  [/if \(this\.finished \|\| fullText === this\.lastSentContent\) return;/g,
+    "if (this.finished || !this.placeholderSent || fullText === this.lastSentContent) return;"],
   [/async finish\(content\) \{\s*if \(this\.finished\) return;\s*this\.finished = true;/g,
-    "async finish(content) { if (this.finished) return; this.finished = true; this.msg.audit?.prepareReply(content);"],
+    "async finish(content) { if (this.finished) return; this.finished = true; "
+      + "clearTimeout(this.streamDeadline); this.msg.audit?.prepareReply(content);"],
   [/const streamSafe = elapsed < STREAM_SAFE_TIMEOUT_MS;/g,
     "const streamSafe = elapsed < STREAM_SAFE_TIMEOUT_MS && Buffer.byteLength(content) <= 20480;"],
+  [/await this\.sendAsyncWithRetry\(content\);/g,
+    'await closeWecomStream(this, "完整回复将另发一条消息。"); await this.sendAsyncWithRetry(content);'],
   [/this\.lastSentContent = fullText;/g,
     'if (!this.lastSentContent) this.log.info("已发送首段流式内容。"); this.lastSentContent = fullText;'],
   [/this\.log\.info\(`Stream reply finished /g,

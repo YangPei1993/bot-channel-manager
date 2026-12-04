@@ -12,7 +12,7 @@ struct AgentCLI: Identifiable, Sendable {
 
     static let supported: [Self] = [
         Self(kind: .codex, executables: ["codex"], package: "@openai/codex@0.173.0",
-             guide: URL(string: "https://developers.openai.com/codex/cli")!, setupArguments: "login", mode: "只读模式"),
+             guide: URL(string: "https://developers.openai.com/codex/cli")!, setupArguments: "login", mode: "按渠道配置"),
         Self(kind: .claude, executables: ["claude"], package: "@anthropic-ai/claude-code@2.1.334",
              guide: URL(string: "https://code.claude.com/docs/en/setup")!, setupArguments: "auth login", mode: "计划模式"),
         Self(kind: .gemini, executables: ["gemini"], package: "@google/gemini-cli@0.71.1",

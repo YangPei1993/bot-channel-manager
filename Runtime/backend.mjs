@@ -9,8 +9,9 @@ import { replyFromAgent } from "./agents.mjs";
 import { jsonLines, outputPreview, streamFlag } from "./channels/streaming.mjs";
 import { streamCodex } from "./codex-stream.mjs";
 
-const [kind, cli, target, targetType] = process.argv.slice(2);
-const store = sessionStore([kind, cli, target, targetType, process.cwd()]);
+const [kind, cli, target, targetType, sandboxSetting] = process.argv.slice(2);
+const store = sessionStore([kind, cli, target, targetType || undefined, process.cwd()]);
+const codexSandbox = sandboxSetting === "danger-full-access" ? "danger-full-access" : "read-only";
 const channelInstructions = process.env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
 delete process.env.BOT_CHANNEL_SESSION_INSTRUCTIONS;
 const preview = outputPreview();
@@ -126,14 +127,17 @@ async function replyFromCodex(text) {
   const attachments = JSON.parse(process.env[attachmentEnvKey] ?? "[]");
   const images = attachments.filter(file => file.kind === "image").map(file => file.path);
   if (preview) {
-    const streamed = await streamCodex({ cli, model: target, text, images, store, instructions: channelInstructions, preview });
+    const streamed = await streamCodex({
+      cli, model: target, text, images, store, instructions: channelInstructions, preview, sandbox: codexSandbox
+    });
     if (streamed) return streamed;
   }
   const directory = await mkdtemp(join(tmpdir(), "wecom-codex-"));
   try {
     const lastMessage = join(directory, "reply.txt");
-    const args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json",
+    const args = ["exec", "--sandbox", codexSandbox, "--skip-git-repo-check", "--json",
       "--output-last-message", lastMessage];
+    if (codexSandbox === "danger-full-access") args.push("-c", 'approval_policy="never"');
     if (target) args.push("--model", target);
     const imageArgs = images.map(path => "--image=" + path);
     const session = await store.get();
