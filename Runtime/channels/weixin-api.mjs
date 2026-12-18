@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
 export const defaultOrigin = "https://ilinkai.weixin.qq.com";
-const baseInfo = { channel_version: "3.0.0-beta-1/BotChannelManager-1.10.0", bot_agent: "BotChannelManager/1.10.0" };
+const baseInfo = { channel_version: "3.0.0-beta-1/BotChannelManager-1.10.1", bot_agent: "BotChannelManager/1.10.1" };
 const appHeaders = { "iLink-App-Id": "bot", "iLink-App-ClientVersion": String(3 << 16) };
 
 export function weixinOrigin(value) {
@@ -54,17 +54,79 @@ export function createWeixinAPI({ origin, token, signal, fetcher = fetch }) {
   return request;
 }
 
-export async function bindWeixin({ signal, showQR, showStatus, readPIN, fetcher = fetch }) {
+async function requestRealNameAuthorization({ signal, showQR, showStatus, fetcher }) {
+  async function request(step, params) {
+    const url = new URL("https://weixin110.qq.com/security/acct/botrealnameverifycgi");
+    url.searchParams.set("step", step);
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    const response = await fetcher(url.href, {
+      method: "GET", headers: { Accept: "application/json" }, redirect: "manual",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("微信实名授权接口暂时不可用。");
+    }
+    const result = await response.json().catch(() => { throw new Error("微信实名授权响应无效。"); });
+    return result?.data && typeof result.data === "object" ? result.data : result;
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await request("get_auth_url", { plugin_version: baseInfo.channel_version });
+    const ticket = result?.bot_spam_ticket;
+    const qr = result?.auth_url;
+    const expiresAt = Number(result?.expire_time) * 1000;
+    if (!/^[a-f0-9]{32}$/iu.test(ticket ?? "") || typeof qr !== "string" || !qr || qr.length > 8192 ||
+        !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      throw new Error("微信未返回有效的实名绑定凭证。");
+    }
+    showQR(qr, "authorization");
+    const deadline = Math.min(Date.now() + 480_000, expiresAt);
+    let refresh = false;
+    while (Date.now() < deadline && !signal.aborted) {
+      let status;
+      try {
+        const checked = await request("query_auth_result", { bot_spam_ticket: ticket });
+        status = checked?.auth_status;
+      } catch {
+        signal.throwIfAborted();
+        status = 0;
+      }
+      if (status === 1 || status === "1") return { ticket, expiresAt };
+      if (status === 2 || status === "2") throw new Error("实名授权未通过，无法绑定好友。");
+      if (status === 3 || status === "3") {
+        refresh = true;
+        break;
+      }
+      if (status !== 0 && status !== "0") throw new Error("微信返回了未知的实名授权状态。");
+      await delay(1000, undefined, { signal });
+    }
+    signal.throwIfAborted();
+    if (!refresh) throw new Error("实名授权超时，请重新开始连接。");
+    showStatus("实名授权码已失效，正在重新获取。");
+  }
+  throw new Error("实名绑定凭证无效，请重新开始连接。");
+}
+
+export async function bindWeixin({ signal, showQR, showStatus, readPIN, otherOwner = false, fetcher = fetch }) {
   const api = createWeixinAPI({ signal, fetcher });
+  const authorization = otherOwner
+    ? await requestRealNameAuthorization({ signal, showQR, showStatus, fetcher }) : undefined;
+  if (authorization) showStatus("实名授权成功，正在生成好友绑定码。");
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (authorization && authorization.expiresAt <= Date.now() + (attempt > 0 ? 60_000 : 0)) {
+      throw new Error("实名授权凭证即将过期，请重新开始连接。");
+    }
     const qr = await api("get_bot_qrcode", {
-      query: { bot_type: "3" }, body: { local_token_list: [] }, authenticated: false
+      query: { bot_type: "3" },
+      body: { local_token_list: [], ...(authorization ? { bot_spam_ticket: authorization.ticket } : {}) },
+      authenticated: false
     });
     if (typeof qr.qrcode !== "string" || !qr.qrcode ||
         typeof qr.qrcode_img_content !== "string" || !qr.qrcode_img_content || qr.qrcode_img_content.length > 8192) {
       throw new Error("微信没有返回有效的绑定二维码。");
     }
-    showQR(qr.qrcode_img_content);
+    showQR(qr.qrcode_img_content, "binding");
     let origin = defaultOrigin;
     let pin;
     const deadline = Date.now() + 5 * 60_000;

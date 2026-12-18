@@ -2,7 +2,7 @@ import { writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { bindWeixin } from "./weixin-api.mjs";
 
-const [file] = process.argv.slice(2);
+const [file, owner = "self"] = process.argv.slice(2);
 const stop = new AbortController();
 const input = createInterface({ input: process.stdin });
 const emit = (type, value) => console.log(JSON.stringify({ type, value }));
@@ -19,8 +19,11 @@ process.once("SIGTERM", cancel);
 process.once("SIGINT", cancel);
 try {
   if (!file) throw new Error("缺少绑定结果文件。");
+  if (!["self", "other"].includes(owner)) throw new Error("微信绑定对象无效。");
   const credentials = await bindWeixin({
-    signal: stop.signal, showQR: qr => emit("qr", qr), showStatus: status => emit("status", status),
+    signal: stop.signal, otherOwner: owner === "other",
+    showQR: (qr, phase) => emit(phase === "authorization" ? "ownerQR" : "qr", qr),
+    showStatus: status => emit("status", status),
     readPIN: () => new Promise(resolve => {
       stop.signal.throwIfAborted();
       resolvePIN = resolve;

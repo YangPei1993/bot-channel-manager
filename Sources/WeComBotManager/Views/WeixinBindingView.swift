@@ -6,6 +6,8 @@ struct WeixinBindingView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var flow = WeixinBinding()
     @State private var pin = ""
+    @State private var owner = WeixinBindingOwner.myself
+    @State private var copiedQR = false
     let onBound: (WeixinCredentials) -> Void
 
     var body: some View {
@@ -13,9 +15,18 @@ struct WeixinBindingView: View {
             SquircleIconBadge(systemImage: "qrcode.viewfinder", gradient: ChannelPlatform.weixin.brandGradient,
                               size: 50, iconScale: 0.48)
             Text("绑定个人微信").font(.title2.bold())
-            Text("使用你自己的手机微信扫描二维码并确认授权。")
+            Picker("绑定对象", selection: $owner) {
+                ForEach(WeixinBindingOwner.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(flow.running)
+
+            Text(owner == .friend ? "你先实名授权，再由好友扫码绑定其微信。" : "使用自己的手机微信扫码并确认授权。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
 
             ZStack {
                 RoundedRectangle(cornerRadius: 14).fill(AppTheme.inputBackground)
@@ -24,7 +35,7 @@ struct WeixinBindingView: View {
                         .interpolation(.none).resizable().scaledToFit()
                         .frame(width: 218, height: 218)
                         .padding(12).background(.white)
-                        .accessibilityLabel("个人微信绑定二维码")
+                        .accessibilityLabel(flow.awaitingOwnerAuthorization ? "微信实名授权二维码" : "个人微信绑定二维码")
                 } else if flow.running {
                     ProgressView().controlSize(.large)
                 } else {
@@ -37,9 +48,18 @@ struct WeixinBindingView: View {
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
+            if flow.running && flow.owner == .friend && !flow.awaitingOwnerAuthorization,
+               let content = flow.qrContent, let image = qrImage(content) {
+                Button(copiedQR ? "已复制绑定码" : "复制好友绑定码") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.writeObjects([image])
+                    copiedQR = true
+                }
+                .buttonStyle(.bordered)
+            }
             if flow.needsPIN {
                 HStack {
-                    TextField("手机微信显示的数字", text: $pin)
+                    TextField(owner == .friend ? "好友微信显示的数字" : "手机微信显示的数字", text: $pin)
                         .textFieldStyle(.roundedBorder)
                     Button("确认") {
                         flow.submitPIN(pin)
@@ -53,7 +73,7 @@ struct WeixinBindingView: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 if !flow.running {
-                    Button("重新获取二维码") { flow.start(onBound: onBound) }
+                    Button("获取二维码") { flow.start(owner: owner, onBound: onBound) }
                         .buttonStyle(.borderedProminent)
                         .tint(ChannelPlatform.weixin.brandColor)
                 }
@@ -61,7 +81,7 @@ struct WeixinBindingView: View {
         }
         .padding(26)
         .frame(width: 440)
-        .task { flow.start(onBound: onBound) }
+        .onChange(of: flow.qrContent) { _, _ in copiedQR = false }
         .onDisappear { flow.stop() }
     }
 

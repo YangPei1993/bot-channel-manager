@@ -8,13 +8,23 @@ struct WeixinCredentials: Decodable {
     let origin: String
 }
 
+enum WeixinBindingOwner: String, CaseIterable, Identifiable {
+    case myself = "self"
+    case friend = "other"
+
+    var id: Self { self }
+    var title: String { self == .myself ? "绑定本人" : "绑定好友" }
+}
+
 @MainActor
 @Observable
 final class WeixinBinding {
     var qrContent: String?
-    var status = "使用手机微信扫描二维码进行绑定。"
+    var status = "选择绑定对象后获取二维码。"
     var running = false
     var needsPIN = false
+    var awaitingOwnerAuthorization = false
+    private(set) var owner = WeixinBindingOwner.myself
 
     @ObservationIgnored private var process: Process?
     @ObservationIgnored private var input: Pipe?
@@ -23,11 +33,11 @@ final class WeixinBinding {
     @ObservationIgnored private var cancelled = false
     @ObservationIgnored private var reportedError = false
 
-    func start(onBound: @escaping (WeixinCredentials) -> Void) {
+    func start(owner: WeixinBindingOwner, onBound: @escaping (WeixinCredentials) -> Void) {
         guard process == nil else { return }
         guard let entry = Bundle.main.resourceURL?.appending(path: "channels/weixin-login.mjs") else { return }
         let file = BridgeRuntime.directory.appending(path: "channels/weixin-binding-\(UUID().uuidString).json")
-        let child = BridgeRuntime.command(entry: entry, arguments: [file.path])
+        let child = BridgeRuntime.command(entry: entry, arguments: [file.path, owner.rawValue])
         let output = Pipe()
         let input = Pipe()
         child.standardOutput = output
@@ -50,10 +60,12 @@ final class WeixinBinding {
         self.process = child
         self.input = input
         self.onBound = onBound
+        self.owner = owner
         running = true
         cancelled = false
         reportedError = false
         needsPIN = false
+        awaitingOwnerAuthorization = owner == .friend
         qrContent = nil
         buffer.removeAll()
         status = "正在向微信获取二维码…"
@@ -100,10 +112,16 @@ final class WeixinBinding {
             guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: String],
                   let value = event["value"] else { continue }
             switch event["type"] {
+            case "ownerQR":
+                qrContent = value
+                awaitingOwnerAuthorization = true
+                needsPIN = false
+                status = "请先用你本人已实名的微信扫码授权。"
             case "qr":
                 qrContent = value
+                awaitingOwnerAuthorization = false
                 needsPIN = false
-                status = "请使用手机微信扫码。"
+                status = owner == .friend ? "实名授权成功，请让好友使用其微信扫描绑定码。" : "请使用手机微信扫码。"
             case "status":
                 status = value
             case "error":
@@ -125,6 +143,7 @@ final class WeixinBinding {
         input = nil
         running = false
         needsPIN = false
+        awaitingOwnerAuthorization = false
         qrContent = nil
         guard !cancelled else { return }
         if code == 0, let data = try? Data(contentsOf: file),

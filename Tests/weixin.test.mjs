@@ -40,6 +40,77 @@ test("个人微信绑定支持扫码、验证码及腾讯域内跳转", async ()
   assert.throws(() => weixinOrigin("https://ilinkai.weixin.qq.com.attacker.test"));
 });
 
+test("好友绑定需先取得本人实名授权，再为好友创建绑定码", async () => {
+  const ticket = "a".repeat(32);
+  const calls = [];
+  const stages = [];
+  const credentials = await bindWeixin({
+    otherOwner: true, signal: new AbortController().signal,
+    showQR: (_, phase) => stages.push(phase), showStatus: () => {}, readPIN: async () => "123456",
+    fetcher: async (url, options) => {
+      const request = new URL(url);
+      const step = request.searchParams.get("step") ?? request.pathname.split("/").at(-1);
+      calls.push(step);
+      if (step === "get_auth_url") {
+        assert.equal(request.hostname, "weixin110.qq.com");
+        assert.match(request.searchParams.get("plugin_version"), /BotChannelManager/);
+        assert.deepEqual(options.headers, { Accept: "application/json" });
+        return Response.json({ data: {
+          bot_spam_ticket: ticket, auth_url: "liteapp://fixture/authorization",
+          expire_time: String(Math.floor(Date.now() / 1000) + 600)
+        } });
+      }
+      if (step === "query_auth_result") {
+        assert.equal(request.searchParams.get("bot_spam_ticket"), ticket);
+        return Response.json({ data: { auth_status: "1" } });
+      }
+      if (step === "get_bot_qrcode") {
+        assert.equal(request.origin, defaultOrigin);
+        assert.deepEqual(JSON.parse(options.body), { local_token_list: [], bot_spam_ticket: ticket });
+        return Response.json({ qrcode: "friend-code", qrcode_img_content: "https://liteapp.weixin.qq.com/friend-test" });
+      }
+      assert.equal(step, "get_qrcode_status");
+      assert.equal(request.searchParams.get("qrcode"), "friend-code");
+      if (!request.searchParams.has("verify_code")) return Response.json({ status: "confirmed_but_need_verifycode" });
+      assert.equal(request.searchParams.get("verify_code"), "123456");
+      return Response.json({ status: "confirmed", bot_token: token,
+        ilink_bot_id: "friend@im.bot", ilink_user_id: "friend@im.wechat", baseurl: defaultOrigin });
+    }
+  });
+  assert.deepEqual(stages, ["authorization", "binding"]);
+  assert.deepEqual(calls, ["get_auth_url", "query_auth_result", "get_bot_qrcode", "get_qrcode_status", "get_qrcode_status"]);
+  assert.equal(credentials.ownerID, "friend@im.wechat");
+});
+
+test("好友实名授权拒绝或凭证失效时不请求好友绑定码", async () => {
+  for (const authStatus of [2, 3]) {
+    let authorizations = 0;
+    let bindingRequests = 0;
+    const qrStages = [];
+    await assert.rejects(bindWeixin({
+      otherOwner: true, signal: new AbortController().signal,
+      showQR: (_, phase) => qrStages.push(phase), showStatus: () => {}, readPIN: assert.fail,
+      fetcher: async (url) => {
+        const request = new URL(url);
+        const step = request.searchParams.get("step");
+        if (step === "get_auth_url") {
+          authorizations++;
+          return Response.json({
+            bot_spam_ticket: String(authorizations).repeat(32), auth_url: "liteapp://fixture/authorization",
+            expire_time: Math.floor(Date.now() / 1000) + 600
+          });
+        }
+        if (step === "query_auth_result") return Response.json({ auth_status: authStatus });
+        bindingRequests++;
+        return Response.json({});
+      }
+    }), authStatus === 2 ? /实名授权未通过/ : /实名绑定凭证无效/);
+    assert.equal(authorizations, authStatus === 2 ? 1 : 2);
+    assert.equal(bindingRequests, 0);
+    assert.ok(qrStages.every(phase => phase === "authorization"));
+  }
+});
+
 test("微信附件在下载后解密，过滤群消息与机器人自己的消息", async () => {
   const png = Buffer.from("89504e470d0a1a0a", "hex");
   const key = Buffer.alloc(16, 7);
