@@ -147,6 +147,13 @@ struct BridgeRuntime {
             ]]]
         }
         settings["streamingReplies"] = channel.streamsReplies
+        if channel.platform == .weixin {
+            settings["credentials"] = [
+                "id": channel.botID.trimmed, "secret": channel.secret.trimmed,
+                "baseURL": channel.weixinBaseURL ?? "https://ilinkai.weixin.qq.com"
+            ]
+            settings["weixinStateDirectory"] = directory.appending(path: "weixin").path
+        }
         settings["streamingPreference"] = ["path": workspaceFile.path, "channelID": channel.id.uuidString.lowercased()]
         if channel.recordsRequests {
             settings["requestLog"] = [

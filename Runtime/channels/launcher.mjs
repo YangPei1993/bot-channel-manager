@@ -6,10 +6,13 @@ import { connectFeishu } from "./feishu.mjs";
 import { createRouter } from "./router.mjs";
 import { connectSlack } from "./slack.mjs";
 import { runTelegram } from "./telegram.mjs";
+import { runWeixin } from "./weixin.mjs";
+import { weixinOrigin } from "./weixin-api.mjs";
 import { openRequestLog } from "./request-log.mjs";
 
 const libraries = {
   telegram: [],
+  weixin: [],
   feishu: ["@larksuiteoapi/node-sdk"],
   slack: ["@slack/socket-mode", "@slack/web-api"]
 };
@@ -21,14 +24,19 @@ async function readConfig(file) {
       !Array.isArray(config.allowedUsers) || !config.allowedUsers.every(user => typeof user === "string")) {
     throw new Error("访问权限无效。");
   }
-  const { id, secret, appToken } = config.credentials ?? {};
+  const { id, secret, appToken, baseURL } = config.credentials ?? {};
   const credentialsOK = {
     telegram: typeof secret === "string" && /^\d+:[a-zA-Z0-9_-]+$/.test(secret),
+    weixin: typeof id === "string" && !!id.trim() && typeof secret === "string" && !!secret.trim(),
     feishu: typeof id === "string" && id.trim() !== "" && typeof secret === "string" && secret.trim() !== "",
     slack: typeof secret === "string" && secret.startsWith("xoxb-") &&
            typeof appToken === "string" && appToken.startsWith("xapp-")
   };
   if (!credentialsOK[config.platform]) throw new Error("凭证格式不正确，请检查对应渠道的配置。");
+  if (config.platform === "weixin") {
+    weixinOrigin(baseURL);
+    if (!config.weixinStateDirectory) throw new Error("缺少个人微信数据目录。");
+  }
   const { command, promptVia, timeoutMs } = config.generic ?? {};
   if (!Array.isArray(command) || !command[0] || !command.every(value => typeof value === "string") ||
       !["stdin", "arg"].includes(promptVia) || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 ||
@@ -74,6 +82,10 @@ async function main() {
   try {
     if (config.platform === "telegram") {
       await runTelegram(config, context);
+      return;
+    }
+    if (config.platform === "weixin") {
+      await runWeixin(config, context);
       return;
     }
     const disconnect = config.platform === "feishu"

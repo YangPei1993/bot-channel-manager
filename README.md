@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/images/app-icon.png" width="96" height="96" alt="机器人渠道管理图标">
   <h1>机器人渠道管理</h1>
-  <p>把企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
-  <p>macOS · SwiftUI · 1.9.5 · MIT</p>
+  <p>把个人微信、企业微信、飞书、Telegram 和 Slack 的对话接到你自己的 AI。</p>
+  <p>macOS · SwiftUI · 1.10.0 · MIT</p>
 </div>
 
 在同一个 macOS 窗口里选平台、绑定 AI、设置访问权限并查看连接状态。可以让企业微信连接 OpenMausBot，让 Telegram 使用 Codex，也可以把消息交给自己的命令行程序。
@@ -30,15 +30,27 @@ cd bot-channel-manager
 | 渠道 | 本工具所需凭证 | 平台侧设置 |
 | --- | --- | --- |
 | 企业微信 | Bot ID、Secret | 使用智能机器人的 API 长连接。也可在本工具中扫码新建。[企微智能机器人 SDK](https://github.com/WecomTeam/aibot-node-sdk) |
+| 个人微信 | iLink Bot ID、Token | 在应用内使用本人微信扫码绑定 ClawBot，按手机提示完成授权或验证码。支持私聊、输入状态与附件。[腾讯 iLink 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md) |
 | 飞书 | App ID、App Secret | 启用应用机器人，通过长连接订阅 `im.message.receive_v1`。授予接收私聊和群聊提及、以应用身份发消息的权限，然后发布版本。[飞书长连接配置](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case) |
 | Telegram | Bot Token | 在 BotFather 创建机器人。本工具使用 `getUpdates` 长轮询，同一个机器人需停用已有 Webhook 或其他轮询接收端。[Telegram Bot API](https://core.telegram.org/bots/api#getupdates) |
 | Slack | Bot Token（`xoxb-`）、App Token（`xapp-`） | 启用 Socket Mode，给 App Token 授予 `connections:write`，给 Bot 授予 `chat:write`、`im:history`、`app_mentions:read`。订阅 `app_mention` 和 `message.im`，安装应用到工作区。要支持私聊，在 App Home 启用消息标签。[Slack Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) |
 
 飞书、Telegram 和 Slack 支持私聊及群内 `@机器人` 的文字消息。Telegram 还支持回复机器人的消息，Slack 的群聊回复留在原线程。校验配置会检查凭证格式、依赖和后端参数，实际收发请通过平台客户端验证。
 
+个人微信通过官方 iLink HTTP 接口长轮询收取消息，回复发送给原私聊用户。新建渠道的白名单为空时，扫码绑定会自动加入绑定者的用户 ID。个人微信目前接入私聊，群聊需要等待平台开放相应能力。
+
+### 个人微信快速接入
+
+1. 点击「添加渠道 → 个人微信」，从「绑定 AI 后端」选择 Codex、OpenMausBot 或其他已配置的后端。
+2. 点击「扫码绑定」，使用自己的手机微信扫描二维码并确认授权。若微信要求数字验证码，在绑定窗口输入手机显示的数字即可。
+3. 绑定成功后，程序自动填入 Bot ID 和 Token。核对访问权限，点击「保存」和「启动渠道」，等待状态变为「已连接」。
+4. 打开手机微信的 ClawBot 私聊，发送文字或附件。在应用的「请求记录」查看收到的消息、机器人回复、会话和执行状态。
+
+登录信息及消息轮询游标保存在本机应用数据目录。个人微信登录失效时可以停止渠道并重新扫码绑定。同一个机器人应保留一个消息接收端。启用流式回复后，微信会以多条消息逐段发送正文。
+
 ## 图片和文件
 
-企业微信、飞书、Telegram 和 Slack 可接收用户发送的图片、文件及同条消息里的文字。私聊可直接发送附件。群聊需要在包含附件的消息中按平台规则提及机器人。Telegram 也可通过回复机器人的消息提交附件。飞书应用需具备[读取消息资源的权限](https://open.feishu.cn/document/server-docs/im-v1/message/get-2)。Slack 需要为机器人添加 `files:read`，并重新安装应用以授权，支持 [Slack 托管的文件](https://docs.slack.dev/messaging/working-with-files/#downloading-files)。
+个人微信、企业微信、飞书、Telegram 和 Slack 可接收用户发送的图片、文件及同条消息里的文字。个人微信也会接收语音转写、语音附件及视频。私聊可直接发送附件。群聊需要在包含附件的消息中按平台规则提及机器人。Telegram 也可通过回复机器人的消息提交附件。飞书应用需具备[读取消息资源的权限](https://open.feishu.cn/document/server-docs/im-v1/message/get-2)。Slack 需要为机器人添加 `files:read`，并重新安装应用以授权，支持 [Slack 托管的文件](https://docs.slack.dev/messaging/working-with-files/#downloading-files)。
 
 企业微信支持引用图片或文件后提问。若群里单发文件时平台未推送给机器人，可以引用该文件并 `@机器人`，或直接发到私聊。
 
@@ -77,11 +89,13 @@ cd bot-channel-manager
 
 在渠道详情切换「流式回复」。该选项按渠道自动保存，默认关闭，从下一条请求开始生效。开启后，企业微信更新原回复，飞书使用流式卡片，Slack 在原线程内更新消息。Telegram 私聊使用草稿预览，群聊更新同一条回复。渠道不支持预览或预览失败时，会尝试发送完整回复。
 
+个人微信在处理请求时显示输入状态。开启流式后，通过多条文本消息陆续发送已生成的内容，并在任务完成后发送剩余正文。
+
 企微在开始处理消息时显示等待动画。关闭流式回复后，等任务完成再一次显示正文。
 企微渠道开启流式回复时，Codex 在处理期间生成的进度说明也会显示在回复气泡里，正式答案开始后更新为正文。
 长任务临近企微桥接的 5 分钟流式窗口时，应用会提前收尾原气泡，任务完成后再另发完整回复。
 
-Codex 通过本机 app-server 转发正文增量并继续使用只读模式。OpenMausBot 读取当前任务会话的实时正文事件，Claude Code、Gemini CLI 和 OpenCode 使用各自的结构化输出，自定义 CLI 使用它的标准输出。Cursor Agent 和只提供完整回复的后端，在生成完成后发送结果。
+Codex 通过本机 app-server 转发正文增量，并使用渠道设置的执行权限。OpenMausBot 读取当前任务会话的实时正文事件，Claude Code、Gemini CLI 和 OpenCode 使用各自的结构化输出，自定义 CLI 使用它的标准输出。Cursor Agent 和只提供完整回复的后端，在生成完成后发送结果。
 
 ## AI 后端
 
@@ -97,7 +111,7 @@ Codex 通过本机 app-server 转发正文增量并继续使用只读模式。Op
 
 ```mermaid
 flowchart LR
-    Message[企业微信 / 飞书 / Telegram / Slack] --> Channel[渠道连接]
+    Message[个人微信 / 企业微信 / 飞书 / Telegram / Slack] --> Channel[渠道连接]
     Channel --> Policy{访问权限}
     Policy -->|允许调用| Session[续接或新开当前聊天会话]
     Session --> Backend[OpenMausBot / Codex / 自定义 CLI]
@@ -130,6 +144,6 @@ BOT_CHANNEL_MODULE_ROOT="$HOME/Library/Application Support/WeComBotManager/runti
   node --test Tests/*.test.mjs
 ```
 
-测试覆盖权限判断、停用回复、会话隔离和闲置过期、`/new`、各平台的消息路由与附件下载，以及企微通用适配器的回环收发。
+测试覆盖权限判断、停用回复、会话隔离和闲置过期、`/new`、各平台的消息路由与附件下载，以及企微通用适配器的回环收发。个人微信测试覆盖扫码与验证码流程、iLink 消息轮询、消息游标持久化、媒体解密、输入状态和分段回复。
 
 本项目采用 [MIT 许可证](LICENSE)。运行时依赖遵循各自的许可证。

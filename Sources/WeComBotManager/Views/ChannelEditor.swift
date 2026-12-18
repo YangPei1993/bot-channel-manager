@@ -45,12 +45,26 @@ struct ChannelEditor: View {
             .background(AppTheme.canvasBackground)
         }
         .sheet(isPresented: $showingBinding) {
-            WeComBindingView { botID, secret in
-                channel.botID = botID
-                channel.secret = secret
-                store.save()
-                store.notice = "企微机器人已绑定，请选择访问权限后启动。"
-                showingBinding = false
+            if channel.platform == .weixin {
+                WeixinBindingView { credentials in
+                    channel.botID = credentials.botID
+                    channel.secret = credentials.token
+                    channel.weixinBaseURL = credentials.origin
+                    channel.weixinOwnerID = credentials.ownerID
+                    if channel.access == .allowlist && channel.users.isEmpty {
+                        channel.allowedUsers = credentials.ownerID
+                    }
+                    store.save()
+                    showingBinding = false
+                }
+            } else {
+                WeComBindingView { botID, secret in
+                    channel.botID = botID
+                    channel.secret = secret
+                    store.save()
+                    store.notice = "企微机器人已绑定，请选择访问权限后启动。"
+                    showingBinding = false
+                }
             }
         }
         .fileImporter(isPresented: $importingPrompt,
@@ -290,7 +304,7 @@ struct ChannelEditor: View {
             }
         ) {
             VStack(alignment: .leading, spacing: 14) {
-                if channel.platform == .wecom && !channel.hasCredential {
+                if channel.platform == .weixin || (channel.platform == .wecom && !channel.hasCredential) {
                     weComQuickBindBanner
                 }
 
@@ -348,10 +362,12 @@ struct ChannelEditor: View {
             .frame(width: 42, height: 42)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("扫码一键创建企微智能机器人")
+                Text(channel.platform == .weixin ? "扫码绑定个人微信" : "扫码一键创建企微智能机器人")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.primary)
-                Text("无需手动复制参数，手机企业微信扫码确认后将自动写入 Bot ID 与 Secret。")
+                Text(channel.platform == .weixin
+                     ? "使用自己的微信扫码并确认授权，登录凭证保存在本机。"
+                     : "无需手动复制参数，手机企业微信扫码确认后将自动写入 Bot ID 与 Secret。")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
@@ -361,7 +377,7 @@ struct ChannelEditor: View {
             Button {
                 showingBinding = true
             } label: {
-                Label("扫码新建", systemImage: "qrcode")
+                Label(channel.platform == .weixin ? (channel.hasCredential ? "重新绑定" : "扫码绑定") : "扫码新建", systemImage: "qrcode")
             }
             .buttonStyle(PrimaryButtonStyle(color: channel.platform.brandColor))
             .disabled(running)
@@ -396,6 +412,24 @@ struct ChannelEditor: View {
                         text: $channel.secret,
                         accent: channel.platform.brandColor
                     )
+                }
+            }
+        case .weixin:
+            VStack(spacing: 12) {
+                FieldBlock(label: "微信 Bot ID") {
+                    ModernTextField(placeholder: "扫码后自动填写", text: $channel.botID,
+                                    monospaced: true, accent: channel.platform.brandColor)
+                }
+                FieldBlock(label: "微信 Bot Token") {
+                    ModernSecretField(placeholder: "扫码后自动填写", text: $channel.secret,
+                                      accent: channel.platform.brandColor)
+                }
+                if let owner = channel.weixinOwnerID {
+                    FieldBlock(label: "绑定用户") {
+                        Text(owner)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
                 }
             }
         case .feishu:
@@ -903,6 +937,7 @@ struct ChannelEditor: View {
     private var setupHint: String {
         switch channel.platform {
         case .wecom: "使用企微智能机器人的 API 长连接凭证。"
+        case .weixin: "使用手机微信扫码绑定。在微信 ClawBot 会话中发送消息，支持私聊及附件。"
         case .feishu: "在飞书应用中开启机器人，订阅接收消息事件并选择长连接。发布版本后可收发。"
         case .telegram: "从 BotFather 获取 Token。由本工具主动轮询，需为该机器人保留一个接收端。"
         case .slack: "开启 Socket Mode，订阅 app_mention 和 message.im，并安装应用到工作区。"

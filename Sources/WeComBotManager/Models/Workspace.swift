@@ -64,13 +64,14 @@ struct BotProfile: Codable, Identifiable {
 }
 
 enum ChannelPlatform: String, Codable, CaseIterable, Identifiable {
-    case wecom, feishu, telegram, slack
+    case wecom, weixin, feishu, telegram, slack
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .wecom: "企业微信"
+        case .weixin: "个人微信"
         case .feishu: "飞书"
         case .telegram: "Telegram"
         case .slack: "Slack"
@@ -80,6 +81,7 @@ enum ChannelPlatform: String, Codable, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .wecom: "bubble.left.and.bubble.right"
+        case .weixin: "bubble.left.and.bubble.right"
         case .feishu: "paperplane"
         case .telegram: "paperplane.circle"
         case .slack: "number"
@@ -89,6 +91,7 @@ enum ChannelPlatform: String, Codable, CaseIterable, Identifiable {
     var userExample: String {
         switch self {
         case .wecom: "企微用户 ID"
+        case .weixin: "微信 iLink 用户 ID"
         case .feishu: "飞书用户 Open ID"
         case .telegram: "Telegram 数字用户 ID"
         case .slack: "Slack 成员 ID"
@@ -99,6 +102,7 @@ enum ChannelPlatform: String, Codable, CaseIterable, Identifiable {
         let address: String
         switch self {
         case .wecom: address = "https://github.com/WecomTeam/aibot-node-sdk"
+        case .weixin: address = "https://github.com/Tencent/openclaw-weixin/blob/main/README.zh_CN.md"
         case .feishu: address = "https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case"
         case .telegram: address = "https://core.telegram.org/bots/tutorial"
         case .slack: address = "https://docs.slack.dev/apis/events-api/using-socket-mode/"
@@ -138,6 +142,8 @@ struct ChannelConfiguration: Codable, Identifiable {
     var botID = ""
     var secret = ""
     var appToken: String?
+    var weixinBaseURL: String?
+    var weixinOwnerID: String?
     var allowedUsers = ""
     var disabledReply: String?
     var sessionExpiryHours: Double?
@@ -149,7 +155,7 @@ struct ChannelConfiguration: Codable, Identifiable {
     private var accessValue: ChannelAccess?
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, profileID, botID, secret, appToken, allowedUsers, disabledReply, sessionExpiryHours
+        case id, name, profileID, botID, secret, appToken, weixinBaseURL, weixinOwnerID, allowedUsers, disabledReply, sessionExpiryHours
         case promptMarkdown, requestRecording, replyStreaming, codexSandboxMode
         case platformValue = "platform"
         case accessValue = "access"
@@ -201,7 +207,7 @@ struct ChannelConfiguration: Codable, Identifiable {
     var hasCredential: Bool {
         guard !secret.trimmed.isEmpty else { return false }
         switch platform {
-        case .wecom, .feishu: return !botID.trimmed.isEmpty
+        case .wecom, .weixin, .feishu: return !botID.trimmed.isEmpty
         case .telegram: return true
         case .slack: return !(appToken ?? "").trimmed.isEmpty
         }
@@ -210,7 +216,7 @@ struct ChannelConfiguration: Codable, Identifiable {
     var connectionKey: String {
         let key: String
         switch platform {
-        case .wecom, .feishu: key = botID.trimmed
+        case .wecom, .weixin, .feishu: key = botID.trimmed
         case .telegram: key = secret.trimmed.components(separatedBy: ":").first ?? ""
         case .slack: key = secret.trimmed
         }

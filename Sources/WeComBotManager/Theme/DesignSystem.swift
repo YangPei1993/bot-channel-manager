@@ -98,6 +98,7 @@ extension ChannelPlatform {
     var brandColor: Color {
         switch self {
         case .wecom: Color(nsColor: AppTheme.rgb(36, 126, 245))
+        case .weixin: Color(nsColor: AppTheme.rgb(7, 193, 96))
         case .feishu: Color(nsColor: AppTheme.rgb(0, 196, 178))
         case .telegram: Color(nsColor: AppTheme.rgb(41, 168, 234))
         case .slack: Color(nsColor: AppTheme.rgb(224, 30, 90))
@@ -109,6 +110,8 @@ extension ChannelPlatform {
         switch self {
         case .wecom:
             colors = [Color(nsColor: AppTheme.rgb(59, 146, 255)), Color(nsColor: AppTheme.rgb(22, 98, 214))]
+        case .weixin:
+            colors = [Color(nsColor: AppTheme.rgb(30, 211, 110)), Color(nsColor: AppTheme.rgb(2, 138, 76))]
         case .feishu:
             colors = [Color(nsColor: AppTheme.rgb(0, 214, 185)), Color(nsColor: AppTheme.rgb(45, 114, 255))]
         case .telegram:
@@ -122,6 +125,7 @@ extension ChannelPlatform {
     var filledIcon: String {
         switch self {
         case .wecom: "bubble.left.and.bubble.right.fill"
+        case .weixin: "bubble.left.and.bubble.right.fill"
         case .feishu: "paperplane.fill"
         case .telegram: "paperplane.circle.fill"
         case .slack: "number"
@@ -131,6 +135,7 @@ extension ChannelPlatform {
     var shortDescription: String {
         switch self {
         case .wecom: "企业微信智能机器人长连接"
+        case .weixin: "个人微信 iLink 扫码与长轮询"
         case .feishu: "飞书应用事件长连接订阅"
         case .telegram: "BotFather 主动轮询接入"
         case .slack: "Socket Mode 工作区实时连接"

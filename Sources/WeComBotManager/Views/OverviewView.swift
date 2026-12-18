@@ -48,7 +48,7 @@ struct OverviewView: View {
                 Text("连接控制台")
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(.primary)
-                Text("集中管理企业微信、飞书、Telegram 与 Slack 到本地 AI 后端的实时桥接。")
+                Text("连接个人微信、企业微信、飞书、Telegram 与 Slack 到本地 AI 后端。")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
             }

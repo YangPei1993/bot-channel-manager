@@ -107,6 +107,8 @@ export function createRouter(config, signal, log, execute = runCommand, requestL
       while (pending.length && !signal.aborted) {
         const message = pending.shift();
         const streaming = message.streaming && streamingEnabled(config) ? message.streaming() : undefined;
+        const isReset = !message.attachments?.length && message.text?.trim() === "/new";
+        const stopTyping = isReset ? undefined : message.onStart?.();
         let answer;
         try {
           answer = await execute(config, message.text ?? "", signal, message.conversation,
@@ -119,6 +121,8 @@ export function createRouter(config, signal, log, execute = runCommand, requestL
           }
           log("AI 后端执行失败，请检查机器人配置、授权和运行状态。");
           answer = "AI 暂时无法回答，请让管理员检查后端配置。";
+        } finally {
+          await stopTyping?.();
         }
         await reply(message, answer, streaming);
       }
